@@ -118,6 +118,7 @@
   .overlay.show { display: flex; }
   .overlay .marker { width: min(72vw, 72vh); height: min(72vw, 72vh); }
   .overlay .marker svg { width: 100%; height: 100%; display: block; }
+  .overlay .preview { position: absolute; right: 10px; bottom: 10px; width: min(34vw, 220px); border: 2px solid #999; border-radius: 6px; display: none; background: #000; }
   .overlay .status { position: absolute; top: 12px; left: 12px; right: 12px; font: 13px/1.4 system-ui, sans-serif; color: #666; text-align: center; }
 
   #printArea { display: none; }
@@ -247,6 +248,7 @@
             <option value="live">Live video + overlay</option>
             <option value="threshold">Threshold image (debug)</option>
           </select></div>
+        <div class="row"><label for="chkMirrorTags">Read mirror-image tags</label><input type="checkbox" id="chkMirrorTags" title="Also accept tags seen in a mirror (left-right reversed). Doubles the codes accepted, so slightly more false detections."></div>
         <div class="row"><label for="chkCand">Show rejected candidates</label><input type="checkbox" id="chkCand"></div>
         <div class="btns"><button id="btnBench">Throughput benchmark</button></div>
         <div id="benchOut" style="margin-top:8px"></div>
@@ -273,6 +275,8 @@
         <p class="note">Measures the <b>whole chain</b>: display → camera exposure → USB/driver → browser → detection. The page flashes a marker on this screen at random moments and times how long it takes until the detector reports it. The camera must see this screen: use an external USB camera aimed at the monitor, a phone's rear camera via a mirror, or a laptop webcam via a mirror. Turn screen brightness up. Results include about half a display refresh of uncertainty.</p>
         <div class="row"><label for="inFlashId">Test marker ID</label><input type="number" id="inFlashId" value="7" min="0"></div>
         <div class="row"><label for="inFlashN">Trials</label><input type="number" id="inFlashN" value="20" min="3" max="200"></div>
+        <div class="row"><label for="chkFlashMirror">Camera sees the screen in a mirror</label><input type="checkbox" id="chkFlashMirror" checked></div>
+        <p class="note">Phone or tablet: use the <b>front camera</b> and hold the device about 20–40 cm from a mirror, screen facing the mirror. With the mirror option on, the test marker is drawn reversed so that the camera sees it the right way round. The test first shows the marker steadily with a small camera preview so you can aim; trials start automatically once the marker is detected.</p>
         <div class="btns"><button id="btnFlash">Start latency test</button></div>
         <div id="flashOut" style="margin-top:8px"></div>
       </div>
@@ -324,6 +328,7 @@ asyncio.run(main())</pre>
 <div class="overlay" id="overlay">
   <div class="status" id="overlayStatus"></div>
   <div class="marker" id="overlayMarker"></div>
+  <canvas id="overlayPreview" class="preview"></canvas>
 </div>
 <div id="printArea"></div>
 
@@ -356,7 +361,12 @@ function rotCW(bits, s) { // rotate s×s matrix 90° clockwise
 }
 function bitsKey(bits) { let k = 0; for (let i = 0; i < bits.length; i++) k = k * 2 + bits[i]; return k; }
 
-function buildDictionary(optName) {
+function flipH(bits, s) { // mirror s×s matrix left↔right
+  const out = new Uint8Array(s * s);
+  for (let r = 0; r < s; r++) for (let c = 0; c < s; c++) out[r * s + c] = bits[r * s + (s - 1 - c)];
+  return out;
+}
+function buildDictionary(optName, mirror = false) {
   const opt = DICT_OPTIONS.find(o => o[0] === optName);
   const base = DICT_DATA[opt[1]];
   const s = base.size, n = s * s, count = Math.min(opt[2], base.codes.length);
@@ -372,7 +382,17 @@ function buildDictionary(optName) {
     }
     ids.push(rots);
   }
-  return { name: optName, size: s, count, ids, lookup };
+  if (mirror) { // a tag seen in a mirror is its left-right flipped image
+    for (let id = 0; id < count; id++) {
+      let b = flipH(ids[id][0], s);
+      for (let k = 0; k < 4; k++) {
+        const key = bitsKey(b);
+        if (!lookup.has(key)) lookup.set(key, { id, rot: k, mirrored: true });
+        b = rotCW(b, s);
+      }
+    }
+  }
+  return { name: optName, size: s, count, ids, lookup, mirror };
 }
 
 // ---------------------------------------------------------------------------
@@ -456,8 +476,10 @@ class ArucoDetector {
       if (res) {
         // reorder corners so corner 0 is the marker's own top-left (OpenCV convention)
         const k = res.rot, c = [];
-        for (let i = 0; i < 4; i++) { const q = (i + k) % 4; c.push(quad[2 * q], quad[2 * q + 1]); }
-        markers.push({ id: res.id, corners: c, perim: ct.n, errors: res.errors });
+        // mirrored tag: the grid's corner k is the tag's top-RIGHT, so the order is k+1, k, k+3, k+2
+        const order = res.mirrored ? [k + 1, k, k + 3, k + 2] : [k, k + 1, k + 2, k + 3];
+        for (const o of order) { const q = o % 4; c.push(quad[2 * q], quad[2 * q + 1]); }
+        markers.push({ id: res.id, corners: c, perim: ct.n, errors: res.errors, mirrored: !!res.mirrored });
       } else rejected.push(quad);
     }
     // de-duplicate (same marker found on nested contours): keep the largest
@@ -590,7 +612,7 @@ class ArucoDetector {
     const bits = new Uint8Array(s * s);
     for (let r = 0; r < s; r++) for (let c = 0; c < s; c++) bits[r * s + c] = cells[(r + 1) * G + c + 1] >= thr ? 1 : 0;
     const hit = dict.lookup.get(bitsKey(bits));
-    if (hit) return { id: hit.id, rot: hit.rot, errors: 0 };
+    if (hit) return { id: hit.id, rot: hit.rot, errors: 0, mirrored: !!hit.mirrored };
     if (maxErr > 0) {
       let best = null, bestD = maxErr + 1;
       for (let id = 0; id < dict.count; id++) {
@@ -1173,7 +1195,7 @@ function drawFrame(res, src, pw, ph) {
     vctx.strokeStyle = "#338ced"; vctx.lineWidth = lw * 1.3;
     vctx.beginPath(); vctx.moveTo(cx, cy); vctx.lineTo(cx + (tx - cx) * 1.6, cy + (ty - cy) * 1.6); vctx.stroke();
     vctx.fillStyle = "#338ced"; vctx.beginPath(); vctx.arc(cx, cy, lw * 1.8, 0, Math.PI * 2); vctx.fill();
-    const label = `id ${m.id}`;
+    const label = `id ${m.id}${m.mirrored ? " (mirror)" : ""}`;
     vctx.save();
     vctx.translate(cx, cy - m.side * lastScale * 0.55 - 4);
     if (mirror) vctx.scale(-1, 1);
@@ -1400,11 +1422,16 @@ function startFlash() {
   flash.id = Math.min(Number($("inFlashId").value) || 0, dict.count - 1);
   flash.total = Math.max(3, Number($("inFlashN").value) || 20);
   flash.trials = []; flash.misses = 0; flash.active = true;
-  $("overlayMarker").innerHTML = markerSVG(dict.name, flash.id, 0);
-  $("overlayMarker").style.visibility = "hidden";
+  const mk = $("overlayMarker");
+  mk.innerHTML = markerSVG(dict.name, flash.id, 0);
+  mk.style.transform = $("chkFlashMirror").checked ? "scaleX(-1)" : "";
   $("overlay").classList.add("show");
   if (document.documentElement.requestFullscreen) document.documentElement.requestFullscreen().catch(() => {});
-  flashNext();
+  // aiming phase: marker visible + live preview until the marker is detected
+  flash.state = "aim"; flash.aimSince = performance.now();
+  mk.style.visibility = "visible";
+  $("overlayPreview").style.display = "block";
+  $("overlayStatus").textContent = "Aim the camera so it sees this marker… (tap or Esc to cancel)";
 }
 function flashStatus(extra = "") {
   const last = flash.trials.length ? flash.trials[flash.trials.length - 1].result.toFixed(0) + " ms" : "–";
@@ -1425,7 +1452,25 @@ function flashNext() {
   }, 700 + Math.random() * 800);
 }
 function flashOnDetection(markers, tResult, captureTime) {
-  if (!flash.active || flash.state !== "shown" || flash.tShow === null) return;
+  if (!flash.active) return;
+  if (flash.state === "aim") {
+    const pv = $("overlayPreview");
+    if (pv.width !== view.width || pv.height !== view.height) { pv.width = view.width; pv.height = view.height; }
+    pv.getContext("2d").drawImage(view, 0, 0);
+    const hit = markers.find(m => m.id === flash.id);
+    if (hit) {
+      flash.state = "idle";
+      $("overlayPreview").style.display = "none";
+      $("overlayStatus").textContent = `Marker found${hit.mirrored ? " (as mirror image)" : ""} · starting trials…`;
+      flash.timer = setTimeout(flashNext, 1000);
+    } else {
+      const seen = markers.map(m => m.id + (m.mirrored ? "ᴹ" : "")).join(", ");
+      $("overlayStatus").textContent = `Aim the camera so it sees this marker · detected now: ${seen || "nothing"}` +
+        (seen ? ` (looking for id ${flash.id})` : (performance.now() - flash.aimSince > 4000 ? " · try the mirror option, more screen brightness, or a closer mirror" : "")) + " · tap or Esc to cancel";
+    }
+    return;
+  }
+  if (flash.state !== "shown" || flash.tShow === null) return;
   if (!markers.some(m => m.id === flash.id)) return;
   clearTimeout(flash.timer);
   flash.trials.push({ result: tResult - flash.tShow, capture: captureTime !== null ? captureTime - flash.tShow : null });
@@ -1434,7 +1479,7 @@ function flashOnDetection(markers, tResult, captureTime) {
 }
 function stopFlash() {
   flash.active = false; flash.state = "idle"; clearTimeout(flash.timer);
-  $("overlay").classList.remove("show");
+  $("overlay").classList.remove("show"); $("overlayPreview").style.display = "none"; $("overlayMarker").style.transform = "";
   if (document.fullscreenElement && document.exitFullscreen) document.exitFullscreen().catch(() => {});
   const r = summary(flash.trials.map(t => t.result)), c = summary(flash.trials.map(t => t.capture ?? NaN));
   if (!r) { $("flashOut").innerHTML = `<p class="note">No successful trials (${flash.misses} misses). Make sure the camera sees the screen and marker ID ${flash.id} is detected.</p>`; return; }
@@ -1511,7 +1556,7 @@ function generateMarkers() {
 $("genGrid").addEventListener("click", e => {
   const it = e.target.closest(".gen-item"); if (!it) return;
   $("overlayMarker").innerHTML = markerSVG(dict.name, Number(it.dataset.id), 0);
-  $("overlayMarker").style.visibility = "visible";
+  $("overlayMarker").style.visibility = "visible"; $("overlayMarker").style.transform = "";
   $("overlayStatus").textContent = `${dict.name} · id ${it.dataset.id} · tap or Esc to close`;
   $("overlay").classList.add("show");
   if (document.documentElement.requestFullscreen) document.documentElement.requestFullscreen().catch(() => {});
@@ -1572,7 +1617,9 @@ function renderDevInfo() {
 $("selDict").innerHTML = DICT_OPTIONS.map(o => `<option value="${o[0]}">${o[0]} (${o[2]} ids)</option>`).join("");
 $("selDict").value = "DICT_APRILTAG_16h5";
 dict = buildDictionary("DICT_APRILTAG_16h5");
-$("selDict").addEventListener("change", () => { dict = buildDictionary($("selDict").value); tracks.clear(); generateMarkers(); });
+function rebuildDict() { dict = buildDictionary($("selDict").value, $("chkMirrorTags").checked); tracks.clear(); }
+$("selDict").addEventListener("change", () => { rebuildDict(); generateMarkers(); });
+$("chkMirrorTags").addEventListener("change", rebuildDict);
 $("btnStart").addEventListener("click", startCamera);
 $("btnStop").addEventListener("click", stopCamera);
 $("btnApply").addEventListener("click", startCamera);
