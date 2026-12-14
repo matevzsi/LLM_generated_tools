@@ -1,0 +1,1359 @@
+<!DOCTYPE html>
+<!--
+  Hovercraft ArUco tracker / camera latency benchmark. Single file, no dependencies, works offline.
+
+  PC (Chrome, Edge, Firefox): double-click the file. Camera access works on file:// pages.
+  Phone / tablet: browsers only allow the camera on https:// (or localhost), so serve the page over https:
+    - put it on any https static host (e.g. GitHub Pages), or
+    - on the PC run an https server with a self-signed certificate and open https://<pc-ip>:8443/aruco_tracker.html
+      on the phone (accept the certificate warning). See the chat notes for a one-line command.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<title>Hovercraft ArUco Tracker – Camera &amp; Latency Benchmark</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #111214;
+    --surface-1: #191919;
+    --surface-2: #222326;
+    --border: #2e3034;
+    --text-primary: #efefef;
+    --text-secondary: #9c9c9c;
+    --accent: #338ced;
+    --series-1: #338ced;   /* pipeline time   */
+    --series-2: #e76624;   /* capture->result */
+    --series-3: #00a888;   /* frame interval  */
+    --good: #0aac23;
+    --warning: #d28e05;
+    --critical: #eb6263;
+    --radius: 10px;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--text-primary); }
+  body { padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
+  header {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px;
+    padding: 10px 16px; border-bottom: 1px solid var(--border); background: var(--surface-1);
+    position: sticky; top: 0; z-index: 5;
+  }
+  header h1 { font-size: 16px; margin: 0; font-weight: 600; }
+  header .sub { color: var(--text-secondary); font-size: 12px; }
+  header .spacer { flex: 1; }
+  button, select, input {
+    font: inherit; font-size: 14px; color: var(--text-primary);
+    background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px;
+    min-height: 36px; padding: 4px 10px;
+  }
+  input[type=checkbox] { min-height: auto; width: 18px; height: 18px; accent-color: var(--accent); }
+  input[type=range] { padding: 0; accent-color: var(--accent); }
+  button { cursor: pointer; }
+  button:hover { border-color: #4a4d52; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  button:disabled { opacity: .45; cursor: default; }
+  .pill { font-size: 12px; padding: 3px 10px; border-radius: 99px; background: var(--surface-2); border: 1px solid var(--border); color: var(--text-secondary); white-space: nowrap; }
+  .pill.ok { color: var(--good); border-color: #1d4a25; }
+  .pill.err { color: var(--critical); border-color: #5a2626; }
+
+  main.layout { display: grid; grid-template-columns: 1fr; gap: 14px; padding: 14px; max-width: 1700px; margin: 0 auto; }
+  @media (min-width: 1100px) { main.layout { grid-template-columns: minmax(0, 1fr) 420px; align-items: start; } }
+
+  .card { background: var(--surface-1); border: 1px solid var(--border); border-radius: var(--radius); }
+  .stage-wrap { display: flex; justify-content: center; background: #000; border-radius: var(--radius); overflow: hidden; border: 1px solid var(--border); }
+  .stage { position: relative; width: 100%; aspect-ratio: 4 / 3; }
+  .stage video, .stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .stage video { object-fit: fill; }
+  .stage.mirror { transform: scaleX(-1); }
+  .placeholder { position: absolute; inset: 0; display: flex; flex-direction: column; gap: 10px; align-items: center; justify-content: center; text-align: center; color: var(--text-secondary); padding: 20px; font-size: 14px; }
+
+  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; margin-top: 14px; }
+  .kpi { padding: 10px 12px; }
+  .kpi .label { font-size: 12px; color: var(--text-secondary); }
+  .kpi .value { font-size: 26px; font-weight: 650; font-variant-numeric: tabular-nums; line-height: 1.2; }
+  .kpi .value small { font-size: 13px; font-weight: 500; color: var(--text-secondary); margin-left: 3px; }
+  .kpi .hint { font-size: 11px; color: var(--text-secondary); margin-top: 2px; min-height: 1em; }
+
+  .chart-card { margin-top: 14px; padding: 12px; }
+  .chart-head { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; justify-content: space-between; margin-bottom: 6px; }
+  .chart-head h2 { font-size: 14px; margin: 0; font-weight: 600; }
+  .legend { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 12px; color: var(--text-secondary); }
+  .legend span::before { content: ""; display: inline-block; width: 14px; height: 3px; border-radius: 2px; margin-right: 6px; vertical-align: middle; background: var(--c); }
+  .chart-box { position: relative; height: 200px; }
+  .chart-box canvas { width: 100%; height: 100%; display: block; }
+  .tooltip { position: absolute; pointer-events: none; background: #0b0b0c; border: 1px solid var(--border); border-radius: 8px; padding: 6px 8px; font-size: 12px; white-space: nowrap; display: none; z-index: 2; font-variant-numeric: tabular-nums; }
+  .tooltip .sw { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 6px; }
+
+  aside { display: flex; flex-direction: column; gap: 10px; }
+  details.card > summary { cursor: pointer; padding: 11px 14px; font-weight: 600; font-size: 14px; list-style: none; display: flex; justify-content: space-between; }
+  details.card > summary::after { content: "▸"; color: var(--text-secondary); }
+  details.card[open] > summary::after { content: "▾"; }
+  details.card > .body { padding: 0 14px 14px; font-size: 13px; }
+  .row { display: grid; grid-template-columns: 140px 1fr; gap: 8px; align-items: center; margin: 7px 0; }
+  .row > label { color: var(--text-secondary); font-size: 13px; }
+  .row > select, .row > input:not([type=checkbox]) { width: 100%; }
+  .btns { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+  .note { color: var(--text-secondary); font-size: 12px; line-height: 1.45; }
+  .note b { color: var(--text-primary); font-weight: 600; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; font-variant-numeric: tabular-nums; }
+  th, td { padding: 4px 6px; text-align: right; border-bottom: 1px solid var(--border); }
+  th:first-child, td:first-child { text-align: left; }
+  th { color: var(--text-secondary); font-weight: 500; }
+  td.dim { color: var(--text-secondary); }
+  .table-scroll { overflow-x: auto; }
+  pre { background: #0b0b0c; border: 1px solid var(--border); border-radius: 8px; padding: 8px; font-size: 11.5px; overflow-x: auto; }
+  code { font-size: 12px; }
+  .kv { display: grid; grid-template-columns: auto 1fr; gap: 3px 12px; font-size: 12.5px; }
+  .kv div:nth-child(odd) { color: var(--text-secondary); }
+  .kv div:nth-child(even) { font-variant-numeric: tabular-nums; word-break: break-word; }
+
+  .gen-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); gap: 10px; margin-top: 10px; }
+  .gen-item { background: #fff; color: #000; border-radius: 6px; padding: 8px; text-align: center; font-size: 11px; cursor: zoom-in; }
+  .gen-item svg { width: 100%; height: auto; display: block; }
+
+  .overlay { position: fixed; inset: 0; z-index: 50; background: #fff; color: #333; display: none; align-items: center; justify-content: center; flex-direction: column; }
+  .overlay.show { display: flex; }
+  .overlay .marker { width: min(72vw, 72vh); height: min(72vw, 72vh); }
+  .overlay .marker svg { width: 100%; height: 100%; display: block; }
+  .overlay .status { position: absolute; top: 12px; left: 12px; right: 12px; font: 13px/1.4 system-ui, sans-serif; color: #666; text-align: center; }
+
+  #printArea { display: none; }
+  @media print {
+    body > *:not(#printArea) { display: none !important; }
+    #printArea { display: block !important; }
+    #printArea .p-item { display: inline-block; margin: 6mm; text-align: center; font: 10pt sans-serif; color: #000; page-break-inside: avoid; }
+    html, body { background: #fff; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>Hovercraft ArUco Tracker</h1>
+    <div class="sub">Camera capture · marker detection · latency &amp; FPS benchmark. Runs fully offline in the browser.</div>
+  </div>
+  <div class="spacer"></div>
+  <span id="statusPill" class="pill">idle</span>
+  <button id="btnStart" class="primary">Start camera</button>
+  <button id="btnStop" disabled>Stop</button>
+</header>
+
+<main class="layout">
+  <section>
+    <div class="stage-wrap">
+      <div class="stage" id="stage">
+        <video id="video" playsinline muted autoplay></video>
+        <canvas id="view"></canvas>
+        <div class="placeholder" id="placeholder">
+          <div style="font-size:15px;color:var(--text-primary)">Press <b>Start camera</b> and allow camera access.</div>
+          <div>Show an ArUco marker to the camera (open <b>Marker generator</b> below to print one, or display one on another device).</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="kpis">
+      <div class="kpi card"><div class="label">Camera frame rate</div><div class="value" id="kCamFps">–<small>fps</small></div><div class="hint" id="kCamFpsHint"></div></div>
+      <div class="kpi card"><div class="label">Processed frame rate</div><div class="value" id="kProcFps">–<small>fps</small></div><div class="hint" id="kProcFpsHint"></div></div>
+      <div class="kpi card"><div class="label">Processing time (p50)</div><div class="value" id="kProc">–<small>ms</small></div><div class="hint" id="kProcHint"></div></div>
+      <div class="kpi card"><div class="label">Capture → result (p50)</div><div class="value" id="kLat">–<small>ms</small></div><div class="hint" id="kLatHint"></div></div>
+      <div class="kpi card"><div class="label">Markers in frame</div><div class="value" id="kMarkers">–</div><div class="hint" id="kMarkersHint"></div></div>
+    </div>
+
+    <div class="chart-card card">
+      <div class="chart-head">
+        <h2>Per-frame timing (last 300 frames, ms)</h2>
+        <div class="legend">
+          <span style="--c:var(--series-1)">Processing (grab → overlay)</span>
+          <span style="--c:var(--series-2)">Capture → result</span>
+          <span style="--c:var(--series-3)">Frame interval</span>
+        </div>
+      </div>
+      <div class="chart-box" id="chartBox">
+        <canvas id="chart"></canvas>
+        <div class="tooltip" id="tooltip"></div>
+      </div>
+    </div>
+
+    <details class="card" style="margin-top:14px" open>
+      <summary>Timing breakdown</summary>
+      <div class="body">
+        <div class="table-scroll">
+          <table id="statsTable">
+            <thead><tr><th>Stage (ms)</th><th>avg</th><th>p50</th><th>p95</th><th>max</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <p class="note" id="latNote"></p>
+        <div class="btns">
+          <button id="btnReset">Reset statistics</button>
+          <button id="btnCopy">Copy report</button>
+          <button id="btnCsv">Download CSV</button>
+        </div>
+      </div>
+    </details>
+  </section>
+
+  <aside>
+    <details class="card" open>
+      <summary>Camera</summary>
+      <div class="body">
+        <div class="row"><label for="selDevice">Device</label><select id="selDevice"><option value="">Default</option></select></div>
+        <div class="row"><label for="selFacing">Facing (mobile)</label>
+          <select id="selFacing"><option value="environment">Rear / environment</option><option value="user">Front / user</option></select></div>
+        <div class="row"><label for="selRes">Resolution</label>
+          <select id="selRes">
+            <option value="320x240">320 × 240</option>
+            <option value="640x480">640 × 480</option>
+            <option value="1280x720" selected>1280 × 720</option>
+            <option value="1920x1080">1920 × 1080</option>
+            <option value="2560x1440">2560 × 1440</option>
+            <option value="3840x2160">3840 × 2160</option>
+          </select></div>
+        <div class="row"><label for="selFps">Requested FPS</label>
+          <select id="selFps"><option>15</option><option selected>30</option><option>60</option><option>90</option><option>120</option></select></div>
+        <div class="row"><label for="chkMirror">Mirror view</label><input type="checkbox" id="chkMirror"></div>
+        <div id="exposureRow" class="row" style="display:none"><label for="rngExposure">Exposure</label>
+          <div style="display:flex;gap:8px;align-items:center"><input type="range" id="rngExposure" style="flex:1"><span id="lblExposure" class="note"></span><button id="btnExpAuto" style="min-height:28px">auto</button></div></div>
+        <div class="btns"><button id="btnApply">Apply (restart camera)</button></div>
+        <div class="kv" id="camInfo" style="margin-top:10px"></div>
+      </div>
+    </details>
+
+    <details class="card" open>
+      <summary>Detector</summary>
+      <div class="body">
+        <div class="row"><label for="selDict">Dictionary</label><select id="selDict"></select></div>
+        <div class="row"><label for="selScale">Processing scale</label>
+          <select id="selScale"><option value="1" selected>100 % (full)</option><option value="0.75">75 %</option><option value="0.5">50 %</option><option value="0.33">33 %</option></select></div>
+        <div class="row"><label for="inWin">Threshold window</label><input type="number" id="inWin" value="0" min="0" max="99" step="2" title="0 = automatic"></div>
+        <div class="row"><label for="inC">Threshold offset C</label><input type="number" id="inC" value="7" min="0" max="50"></div>
+        <div class="row"><label for="inMinPer">Min marker perimeter</label><input type="number" id="inMinPer" value="40" min="12" max="2000" title="pixels, in processed image"></div>
+        <div class="row"><label for="selErr">Max bit errors</label><select id="selErr"><option value="0" selected>0 (strict)</option><option value="1">1</option><option value="2">2</option></select></div>
+        <div class="row"><label for="chkRefine">Sub-pixel corners</label><input type="checkbox" id="chkRefine" checked></div>
+        <div class="row"><label for="selView">View</label>
+          <select id="selView">
+            <option value="processed" selected>Processed frame + overlay</option>
+            <option value="live">Live video + overlay</option>
+            <option value="threshold">Threshold image (debug)</option>
+          </select></div>
+        <div class="row"><label for="chkCand">Show rejected candidates</label><input type="checkbox" id="chkCand"></div>
+        <div class="btns"><button id="btnBench">Throughput benchmark</button></div>
+        <div id="benchOut" style="margin-top:8px"></div>
+        <p class="note">The benchmark runs the detector repeatedly on a snapshot of the current frame at several resolutions, without waiting for the camera. It shows how fast the detection itself is on this device, independent of the camera frame rate. Point the camera at your markers first.</p>
+      </div>
+    </details>
+
+    <details class="card" open>
+      <summary>Detected markers</summary>
+      <div class="body">
+        <div class="table-scroll">
+          <table id="markerTable">
+            <thead><tr><th>ID</th><th>x px</th><th>y px</th><th>θ °</th><th>side px</th><th>seen %</th><th>σ pos px</th></tr></thead>
+            <tbody><tr><td colspan="7" class="dim">no markers yet</td></tr></tbody>
+          </table>
+        </div>
+        <p class="note">θ = heading of the marker's top edge (0° = image right, counter-clockwise positive). <b>seen %</b> = detection rate over the last 120 processed frames. <b>σ pos</b> = position jitter (std. dev.). Keep the marker still to measure noise.</p>
+      </div>
+    </details>
+
+    <details class="card">
+      <summary>End-to-end latency test (screen flash)</summary>
+      <div class="body">
+        <p class="note">Measures the <b>whole chain</b>: display → camera exposure → USB/driver → browser → detection. The page flashes a marker on this screen at random moments and times how long it takes until the detector reports it. The camera must see this screen: use an external USB camera aimed at the monitor, a phone's rear camera via a mirror, or a laptop webcam via a mirror. Turn screen brightness up. Results include about half a display refresh of uncertainty.</p>
+        <div class="row"><label for="inFlashId">Test marker ID</label><input type="number" id="inFlashId" value="7" min="0"></div>
+        <div class="row"><label for="inFlashN">Trials</label><input type="number" id="inFlashN" value="20" min="3" max="200"></div>
+        <div class="btns"><button id="btnFlash">Start latency test</button></div>
+        <div id="flashOut" style="margin-top:8px"></div>
+      </div>
+    </details>
+
+    <details class="card">
+      <summary>Socket output (WebSocket)</summary>
+      <div class="body">
+        <p class="note">Each processed frame is turned into the message teams would receive. If you connect to a WebSocket server that echoes messages back, the round-trip time is measured too.</p>
+        <div class="row"><label for="inWs">Server URL</label><input id="inWs" value="ws://localhost:8765"></div>
+        <div class="btns"><button id="btnWs">Connect</button><span id="wsState" class="pill">disconnected</span></div>
+        <div class="kv" id="wsInfo" style="margin-top:10px"></div>
+        <p class="note" style="margin-top:10px">Last message (<span id="msgSize">0</span> bytes):</p>
+        <pre id="msgPreview">–</pre>
+        <p class="note">Minimal Python echo server (<code>pip install websockets</code>):</p>
+<pre>import asyncio, websockets
+
+async def handler(ws):
+    async for msg in ws:
+        await ws.send(msg)   # echo -> page measures round trip
+
+async def main():
+    async with websockets.serve(handler, "0.0.0.0", 8765):
+        await asyncio.Future()
+
+asyncio.run(main())</pre>
+        <p class="note">A page served over https:// can only open wss:// sockets (except to localhost).</p>
+      </div>
+    </details>
+
+    <details class="card">
+      <summary>Marker generator</summary>
+      <div class="body">
+        <div class="row"><label for="genFrom">IDs from / to</label><div style="display:flex;gap:8px"><input type="number" id="genFrom" value="0" min="0" style="width:50%"><input type="number" id="genTo" value="11" min="0" style="width:50%"></div></div>
+        <div class="row"><label for="genMm">Print size (mm)</label><input type="number" id="genMm" value="60" min="10" max="250"></div>
+        <div class="btns"><button id="btnGen">Generate</button><button id="btnPrint">Print</button></div>
+        <p class="note">Uses the dictionary selected under <b>Detector</b>. Markers are compatible with OpenCV <code>cv2.aruco</code>. Tap a marker to show it full screen (handy for using a phone or tablet as a test target). Print at 100 % scale and keep a white margin of at least one cell around each marker.</p>
+        <div class="gen-grid" id="genGrid"></div>
+      </div>
+    </details>
+
+    <details class="card">
+      <summary>Device &amp; browser</summary>
+      <div class="body"><div class="kv" id="devInfo"></div></div>
+    </details>
+  </aside>
+</main>
+
+<div class="overlay" id="overlay">
+  <div class="status" id="overlayStatus"></div>
+  <div class="marker" id="overlayMarker"></div>
+</div>
+<div id="printArea"></div>
+
+<script>
+"use strict";
+// ---------------------------------------------------------------------------
+// ArUco dictionaries, extracted from OpenCV (cv2.aruco). Each code is the inner
+// bit matrix (row-major, MSB first, 1 = white) as hex.
+// ---------------------------------------------------------------------------
+const DICT_DATA = {"DICT_4X4_250":{"size":4,"codes":["b532","f9a","332d","9946","549e","79cd","9e2e","c4f2","feda","cf56","f991","11a7","eb7","2a0f","24b1","263e","4665","6600","6c5e","76af","868b","b02b","ccd5","dd82","fe47","9471","ace4","a554","2123","346f","4415","57b2","9ecf","f0cb","8ae","929","1875","4ff","df6","1c5a","1718","2a28","328c","38b2","24e8","2eeb","2d3f","4b64","502e","5013","5194","5568","5d41","5f97","6801","6867","6124","61e9","6b12","6fe5","67df","7e1b","80a0","8344","8ba2","937a","846c","852a","859c","9c89","9fa1","bb7c","bc04","b65b","bfc8","b7ab","ca1f","c962","d958","d3d5","cc98","c7a0","c537","e95d","f925","fbbb","ee2a","f74d","3575","8aad","7617","acf","64b","2dc1","49d8","43f4","4f36","4fd3","69e4","70c7","7a6e","b4ea","ed4f","fce7","fea6","25","43","a88","a86","26f","1c","97","837","a31","9c6","b01","9fb","b58","1082","182d","1078","1073","1274","12b1","1af9","1306","c0e","cf1","433","c9f","ef2","efd","74c","fa4","72f","5b5","f91","7db","1ee4","1439","1d80","15c8","1f8b","15ba","1db1","2080","28e9","22a2","2853","2af0","22f7","2940","2146","29b9","2b9c","2bb2","38ca","382e","3007","38e7","3a49","3a65","325d","3b88","391d","3bd3","2647","2780","2faa","2d14","25de","2553","2f77","3448","3ca8","3c41","340d","34fb","369a","3de0","356a","3d09","3ded","3fc4","3f6c","37ce","3d5c","3d76","37b0","3f17","3fff","48e5","4268","4a2d","4160","4951","41dd","4bdf","584f","5a48","5816","505d","5afa","5ab5","5123","5b8a","5919","5135","4c69","46c1","4e0b","445f","4e59","4d83","4d7d","47d8","4773","5c85","5e44","562b","5cbb","55c3","5f6e","5feb","5d12","555e","6270","6215","61c2","6b20","6345","6b5c","6b5b","780c","7acf","787f","7980","71e5","7174","79b6","71d3","7b33","646a","66a8","6ea7","6e91","6522","6dcb","678d","6d31"]},"DICT_5X5_250":{"size":5,"codes":["145b2bc","1c06e6","1af0edd","10395f7","1aeb524","1d4082d","d3d7ec","e2146b","10d6132","1313fa5","13cee03","1a2dac0","1e62b11","5e7166","1fcfca8","51e37f","97a758","bea26f","f64dc4","1061de8","12dda75","150e440","16b0ca1","ba12de","19cd023","1a59972","1c3ce8b","224246","3b9672","24223b","27376e","368873","40d0ce","4aaac8","4643ba","7a6fea","998aac","82d101","9aad1d","863c72","ad2825","a52f9e","d849f7","c309d9","da7e31","e9627a","e9b997","f94806","f59125","f6b7d7","11b58e4","11ad279","11e380b","1169445","12ffb4a","158cb8d","15987f0","1422fdf","14e1227","156df22","173dbf1","164c93c","17cbb86","1880a87","19147dd","184eb8a","18d85ad","1b2cda9","1babd73","1e9d432","1e76528","f5740a","1b11a53","18ce65","2ab219","98e981","a8061c","141a158","185314c","196d12c","1fad3a2","922b5","19bce0","b547c","2c76f","132289","12d2a7","c4b43","67bc5","faa0d","1f1f54","38e879","323b23","2c3647","2da51b","2e9d8d","27c562","3efdf5","521ee0","448efd","542f81","55f6c9","47e008","4f9bf8","46d558","5ef65e","692188","6013ad","68bc21","72a5d0","6400e2","6dce3a","891409","89d9fd","8a3ee5","8a952a","8c277d","9d0612","8ee533","9f04fb","b86f1b","b1faee","a36ff0","b275f6","b53332","a603e1","a798cf","a6dc02","b64b5f","bfab99","cacc85","cb8f5e","cc6ea2","ce198b","e12cbb","f8c701","f35752","e47a8c","e7cb65","1084d18","113e202","10d5dd3","11447f3","1286ae3","1388a36","12a3f49","12d1b20","12e4d6e","1366ece","1378dc1","14134dd","148a50d","151610b","15b3684","15fe0b1","1605cc7","1601e30","179d565","17d8899","16705f4","166b079","17e8bdc","17eac67","18875e0","199d306","18a6601","19a44c7","18c1115","18d287e","195dd09","19f4e25","196c3c5","1a005d2","1b96e8c","1b31709","1b39d64","1a53281","1a5a22e","1bcb4dd","1b48e85","1b67820","1b71f92","1d031c7","1ca38de","1c35c71","1db72f7","1d3c064","1d6ba18","1dff33a","1f02202","1f00fa6","1ec0441","1ec36bf","1fd6bda","1f46671","1f49583","1ee5ee1","1efd5f9","1fe3129","1f746bc","d1705e","1321e17","133b04d","1c8be1d","3a20dd","558261","6882c7","6f80e9","7e6b97","ad4098","ae7073","cd3170","e74a2e","fe59fb","1168fd2","14b872e","15353d6","16a336e","165b533","18983e8","195723c","1b0df47","1bf1b1c","1cacd1f","1da8e35","1e0cf0d","853dd","468f","145f6","9919c","1a5c3","18141e","11178c","190cb6","b03fa","2e23c","3842b","3cee2","12537e","1a2037","1a0a30","1bda5f","1acdbc","13e4ec","5a105","4c592","de752","dde46","1c7c24","1535bb"]},"DICT_6X6_250":{"size":6,"codes":["1e3dd82a6","efba3891","15907eacd","c91b3069e","d607d6e15","d8e8e0e68","4268b41f5","88a50f29a","307d524fd","3c2f34b3c","45dfc74e3","48d85b257","710558fc6","86dcfad07","8d72a93f6","a2b89dcde","9fd1e9c4","154dbd18f","300a310e2","4807efafd","56df11db6","66883274c","76e8cb781","9a53d9cf3","a9cb84024","c67549490","c1d288941","e7480852b","ea2fca848","e963b77b1","fa36652af","65bff7bd","541d72d6","cf7246a2","1338a39eb","15a893e74","3a417ee9e","4f11e26c0","530db6d20","589bfae34","6409e8a0b","60537a891","6159069ba","6bff78d7b","70ad96a4f","75846f71a","7a95192fc","8609760aa","8a2d44c3f","93eb78b14","988da84d4","9ede2b3c8","a529e07b8","b593b855f","b7f8e426f","bc205225e","c04487765","c4c324259","c5a91bd8d","ce73e6b2c","cd0ca6272","c9435d44d","cfbe80f34","e57d15877","efc6858e9","f77ef3772","2ce43f254","2bdcff4b3","37c7ddbda","a1a254e0f","a982c1bb5","d81b49b08","35829f86","7c4095fc","fe26617b","144836441","10ad5ffb7","12829553f","16e13184c","187a496b0","1ae886112","1913ae0a1","1b67b5a17","25dc95f0b","288961f76","3354146aa","31c16c1f7","33cb18c66","3ecfe490f","464518a3f","44ba70b67","419c623e8","48d1914a1","54f499f6d","575a9c813","558355b2c","57b77610f","5c3436fe4","5c48fc77e","5e6eef402","5f233b6ff","5b742a632","650fa33ae","65d3175cc","6a9c245ae","69c5f3042","69d2484ea","7479e2de6","72cf23eab","77b1dc414","7e0c07217","7a6970647","78b2d8707","79c585794","866f59fc6","82f6727f5","854e2f414","9a1185934","9c7160c97","9dd194fd8","a21e12e38","ae701c82c","ad01219c1","b0351f9ee","b64ad80d4","b537314b4","beaac7e3b","bb683dbcf","c672f72c1","c1e74dbab","cb55ee59d","cba053724","d0090fcf1","d06c3ad54","d3f120574","e6e33b1a7","e3533ea4a","e8068eb14","ec07c0597","eaf3803da","f63b27d88","f30798379","fe4bba9b9","aba57d86b","c0d1625ab","13ce7bae7","4e81fd617","56e076320","6a708a540","72a898a18","815d42f80","cf4cc3d5f","d6bb65864","ecd313a31","f521f5207","f91fa5df7","24f47a7","84d882","43cc2f29","47b50211","67ae4c1d","aa968a3","4d138e94","510a80da","140b0007","19d9cee1","81057e3b","86b97b66","ee8b860a","b6c76b9b","fdcb98cb","fcacf3a0","14249fd98","1407201fd","150910d57","135cd7307","11479abb6","1cb9a9238","1cdd07766","1f2e7c24b","196642477","1957d4c84","1fa8f4f04","1b8246ed8","1baee10fe","22a4b63ca","22bf9012f","232c15b40","255aa966c","27a5afa97","25f40e425","286655cde","2c427e0e0","2ab97cbd0","2946e1d23","2da628410","2bfb209a6","368cd66bc","3487777c7","34ddeb840","3791f76f1","3a228e175","3e13bd408","3c9843ca2","39589d179","3974daeeb","3f6dbc731","3d6bc050c","39ab27497","46024e25e","4682ba0bc","42e9cd5ae","44c9b7b3f","40c7d41e9","46d2b4cce","43195356b","4122e6dd9","4753a59ab","4e1ef1e08","4e4ac0960","4e5faa06f","4a8d32943","491594b39","4d4ddb621","4ba761e81","49d483d8e","56290ef6c","537ed5ffc","55f5a7afa","55d5ea64f","581bab1da","5ebe926dd","5f10f99b5","5d1edfa5c","5f718df02","5de11e468","6033bb247","64581afe1","63c8dda76","61da3d8fd","6e3a22afa","6e6105b71","6a89a9e8c","6a97224f5","6b12c3801","6b684b22a","6f94c1579","6da6fea0d","6feaca457","703d38a60"]},"DICT_ARUCO_ORIGINAL":{"size":5,"codes":["1084210","1084217","1084209","108420e","10842f0","10842f7","10842e9","10842ee","1084130","1084137","1084129","108412e","10841d0","10841d7","10841c9","10841ce","1085e10","1085e17","1085e09","1085e0e","1085ef0","1085ef7","1085ee9","1085eee","1085d30","1085d37","1085d29","1085d2e","1085dd0","1085dd7","1085dc9","1085dce","1082610","1082617","1082609","108260e","10826f0","10826f7","10826e9","10826ee","1082530","1082537","1082529","108252e","10825d0","10825d7","10825c9","10825ce","1083a10","1083a17","1083a09","1083a0e","1083af0","1083af7","1083ae9","1083aee","1083930","1083937","1083929","108392e","10839d0","10839d7","10839c9","10839ce","10bc210","10bc217","10bc209","10bc20e","10bc2f0","10bc2f7","10bc2e9","10bc2ee","10bc130","10bc137","10bc129","10bc12e","10bc1d0","10bc1d7","10bc1c9","10bc1ce","10bde10","10bde17","10bde09","10bde0e","10bdef0","10bdef7","10bdee9","10bdeee","10bdd30","10bdd37","10bdd29","10bdd2e","10bddd0","10bddd7","10bddc9","10bddce","10ba610","10ba617","10ba609","10ba60e","10ba6f0","10ba6f7","10ba6e9","10ba6ee","10ba530","10ba537","10ba529","10ba52e","10ba5d0","10ba5d7","10ba5c9","10ba5ce","10bba10","10bba17","10bba09","10bba0e","10bbaf0","10bbaf7","10bbae9","10bbaee","10bb930","10bb937","10bb929","10bb92e","10bb9d0","10bb9d7","10bb9c9","10bb9ce","104c210","104c217","104c209","104c20e","104c2f0","104c2f7","104c2e9","104c2ee","104c130","104c137","104c129","104c12e","104c1d0","104c1d7","104c1c9","104c1ce","104de10","104de17","104de09","104de0e","104def0","104def7","104dee9","104deee","104dd30","104dd37","104dd29","104dd2e","104ddd0","104ddd7","104ddc9","104ddce","104a610","104a617","104a609","104a60e","104a6f0","104a6f7","104a6e9","104a6ee","104a530","104a537","104a529","104a52e","104a5d0","104a5d7","104a5c9","104a5ce","104ba10","104ba17","104ba09","104ba0e","104baf0","104baf7","104bae9","104baee","104b930","104b937","104b929","104b92e","104b9d0","104b9d7","104b9c9","104b9ce","1074210","1074217","1074209","107420e","10742f0","10742f7","10742e9","10742ee","1074130","1074137","1074129","107412e","10741d0","10741d7","10741c9","10741ce","1075e10","1075e17","1075e09","1075e0e","1075ef0","1075ef7","1075ee9","1075eee","1075d30","1075d37","1075d29","1075d2e","1075dd0","1075dd7","1075dc9","1075dce","1072610","1072617","1072609","107260e","10726f0","10726f7","10726e9","10726ee","1072530","1072537","1072529","107252e","10725d0","10725d7","10725c9","10725ce","1073a10","1073a17","1073a09","1073a0e","1073af0","1073af7","1073ae9","1073aee","1073930","1073937","1073929","107392e","10739d0","10739d7","10739c9","10739ce","1784210","1784217","1784209","178420e","17842f0","17842f7","17842e9","17842ee","1784130","1784137","1784129","178412e","17841d0","17841d7","17841c9","17841ce","1785e10","1785e17","1785e09","1785e0e","1785ef0","1785ef7","1785ee9","1785eee","1785d30","1785d37","1785d29","1785d2e","1785dd0","1785dd7","1785dc9","1785dce","1782610","1782617","1782609","178260e","17826f0","17826f7","17826e9","17826ee","1782530","1782537","1782529","178252e","17825d0","17825d7","17825c9","17825ce","1783a10","1783a17","1783a09","1783a0e","1783af0","1783af7","1783ae9","1783aee","1783930","1783937","1783929","178392e","17839d0","17839d7","17839c9","17839ce","17bc210","17bc217","17bc209","17bc20e","17bc2f0","17bc2f7","17bc2e9","17bc2ee","17bc130","17bc137","17bc129","17bc12e","17bc1d0","17bc1d7","17bc1c9","17bc1ce","17bde10","17bde17","17bde09","17bde0e","17bdef0","17bdef7","17bdee9","17bdeee","17bdd30","17bdd37","17bdd29","17bdd2e","17bddd0","17bddd7","17bddc9","17bddce","17ba610","17ba617","17ba609","17ba60e","17ba6f0","17ba6f7","17ba6e9","17ba6ee","17ba530","17ba537","17ba529","17ba52e","17ba5d0","17ba5d7","17ba5c9","17ba5ce","17bba10","17bba17","17bba09","17bba0e","17bbaf0","17bbaf7","17bbae9","17bbaee","17bb930","17bb937","17bb929","17bb92e","17bb9d0","17bb9d7","17bb9c9","17bb9ce","174c210","174c217","174c209","174c20e","174c2f0","174c2f7","174c2e9","174c2ee","174c130","174c137","174c129","174c12e","174c1d0","174c1d7","174c1c9","174c1ce","174de10","174de17","174de09","174de0e","174def0","174def7","174dee9","174deee","174dd30","174dd37","174dd29","174dd2e","174ddd0","174ddd7","174ddc9","174ddce","174a610","174a617","174a609","174a60e","174a6f0","174a6f7","174a6e9","174a6ee","174a530","174a537","174a529","174a52e","174a5d0","174a5d7","174a5c9","174a5ce","174ba10","174ba17","174ba09","174ba0e","174baf0","174baf7","174bae9","174baee","174b930","174b937","174b929","174b92e","174b9d0","174b9d7","174b9c9","174b9ce","1774210","1774217","1774209","177420e","17742f0","17742f7","17742e9","17742ee","1774130","1774137","1774129","177412e","17741d0","17741d7","17741c9","17741ce","1775e10","1775e17","1775e09","1775e0e","1775ef0","1775ef7","1775ee9","1775eee","1775d30","1775d37","1775d29","1775d2e","1775dd0","1775dd7","1775dc9","1775dce","1772610","1772617","1772609","177260e","17726f0","17726f7","17726e9","17726ee","1772530","1772537","1772529","177252e","17725d0","17725d7","17725c9","17725ce","1773a10","1773a17","1773a09","1773a0e","1773af0","1773af7","1773ae9","1773aee","1773930","1773937","1773929","177392e","17739d0","17739d7","17739c9","17739ce","984210","984217","984209","98420e","9842f0","9842f7","9842e9","9842ee","984130","984137","984129","98412e","9841d0","9841d7","9841c9","9841ce","985e10","985e17","985e09","985e0e","985ef0","985ef7","985ee9","985eee","985d30","985d37","985d29","985d2e","985dd0","985dd7","985dc9","985dce","982610","982617","982609","98260e","9826f0","9826f7","9826e9","9826ee","982530","982537","982529","98252e","9825d0","9825d7","9825c9","9825ce","983a10","983a17","983a09","983a0e","983af0","983af7","983ae9","983aee","983930","983937","983929","98392e","9839d0","9839d7","9839c9","9839ce","9bc210","9bc217","9bc209","9bc20e","9bc2f0","9bc2f7","9bc2e9","9bc2ee","9bc130","9bc137","9bc129","9bc12e","9bc1d0","9bc1d7","9bc1c9","9bc1ce","9bde10","9bde17","9bde09","9bde0e","9bdef0","9bdef7","9bdee9","9bdeee","9bdd30","9bdd37","9bdd29","9bdd2e","9bddd0","9bddd7","9bddc9","9bddce","9ba610","9ba617","9ba609","9ba60e","9ba6f0","9ba6f7","9ba6e9","9ba6ee","9ba530","9ba537","9ba529","9ba52e","9ba5d0","9ba5d7","9ba5c9","9ba5ce","9bba10","9bba17","9bba09","9bba0e","9bbaf0","9bbaf7","9bbae9","9bbaee","9bb930","9bb937","9bb929","9bb92e","9bb9d0","9bb9d7","9bb9c9","9bb9ce","94c210","94c217","94c209","94c20e","94c2f0","94c2f7","94c2e9","94c2ee","94c130","94c137","94c129","94c12e","94c1d0","94c1d7","94c1c9","94c1ce","94de10","94de17","94de09","94de0e","94def0","94def7","94dee9","94deee","94dd30","94dd37","94dd29","94dd2e","94ddd0","94ddd7","94ddc9","94ddce","94a610","94a617","94a609","94a60e","94a6f0","94a6f7","94a6e9","94a6ee","94a530","94a537","94a529","94a52e","94a5d0","94a5d7","94a5c9","94a5ce","94ba10","94ba17","94ba09","94ba0e","94baf0","94baf7","94bae9","94baee","94b930","94b937","94b929","94b92e","94b9d0","94b9d7","94b9c9","94b9ce","974210","974217","974209","97420e","9742f0","9742f7","9742e9","9742ee","974130","974137","974129","97412e","9741d0","9741d7","9741c9","9741ce","975e10","975e17","975e09","975e0e","975ef0","975ef7","975ee9","975eee","975d30","975d37","975d29","975d2e","975dd0","975dd7","975dc9","975dce","972610","972617","972609","97260e","9726f0","9726f7","9726e9","9726ee","972530","972537","972529","97252e","9725d0","9725d7","9725c9","9725ce","973a10","973a17","973a09","973a0e","973af0","973af7","973ae9","973aee","973930","973937","973929","97392e","9739d0","9739d7","9739c9","9739ce","e84210","e84217","e84209","e8420e","e842f0","e842f7","e842e9","e842ee","e84130","e84137","e84129","e8412e","e841d0","e841d7","e841c9","e841ce","e85e10","e85e17","e85e09","e85e0e","e85ef0","e85ef7","e85ee9","e85eee","e85d30","e85d37","e85d29","e85d2e","e85dd0","e85dd7","e85dc9","e85dce","e82610","e82617","e82609","e8260e","e826f0","e826f7","e826e9","e826ee","e82530","e82537","e82529","e8252e","e825d0","e825d7","e825c9","e825ce","e83a10","e83a17","e83a09","e83a0e","e83af0","e83af7","e83ae9","e83aee","e83930","e83937","e83929","e8392e","e839d0","e839d7","e839c9","e839ce","ebc210","ebc217","ebc209","ebc20e","ebc2f0","ebc2f7","ebc2e9","ebc2ee","ebc130","ebc137","ebc129","ebc12e","ebc1d0","ebc1d7","ebc1c9","ebc1ce","ebde10","ebde17","ebde09","ebde0e","ebdef0","ebdef7","ebdee9","ebdeee","ebdd30","ebdd37","ebdd29","ebdd2e","ebddd0","ebddd7","ebddc9","ebddce","eba610","eba617","eba609","eba60e","eba6f0","eba6f7","eba6e9","eba6ee","eba530","eba537","eba529","eba52e","eba5d0","eba5d7","eba5c9","eba5ce","ebba10","ebba17","ebba09","ebba0e","ebbaf0","ebbaf7","ebbae9","ebbaee","ebb930","ebb937","ebb929","ebb92e","ebb9d0","ebb9d7","ebb9c9","ebb9ce","e4c210","e4c217","e4c209","e4c20e","e4c2f0","e4c2f7","e4c2e9","e4c2ee","e4c130","e4c137","e4c129","e4c12e","e4c1d0","e4c1d7","e4c1c9","e4c1ce","e4de10","e4de17","e4de09","e4de0e","e4def0","e4def7","e4dee9","e4deee","e4dd30","e4dd37","e4dd29","e4dd2e","e4ddd0","e4ddd7","e4ddc9","e4ddce","e4a610","e4a617","e4a609","e4a60e","e4a6f0","e4a6f7","e4a6e9","e4a6ee","e4a530","e4a537","e4a529","e4a52e","e4a5d0","e4a5d7","e4a5c9","e4a5ce","e4ba10","e4ba17","e4ba09","e4ba0e","e4baf0","e4baf7","e4bae9","e4baee","e4b930","e4b937","e4b929","e4b92e","e4b9d0","e4b9d7","e4b9c9","e4b9ce","e74210","e74217","e74209","e7420e","e742f0","e742f7","e742e9","e742ee","e74130","e74137","e74129","e7412e","e741d0","e741d7","e741c9","e741ce","e75e10","e75e17","e75e09","e75e0e","e75ef0","e75ef7","e75ee9","e75eee","e75d30","e75d37","e75d29","e75d2e","e75dd0","e75dd7","e75dc9","e75dce","e72610","e72617","e72609","e7260e","e726f0","e726f7","e726e9","e726ee","e72530","e72537","e72529","e7252e","e725d0","e725d7","e725c9","e725ce","e73a10","e73a17","e73a09","e73a0e","e73af0","e73af7","e73ae9","e73aee","e73930","e73937","e73929","e7392e","e739d0","e739d7","e739c9","e739ce"]}};
+
+const DICT_OPTIONS = [
+  ["DICT_4X4_50", "DICT_4X4_250", 50], ["DICT_4X4_100", "DICT_4X4_250", 100], ["DICT_4X4_250", "DICT_4X4_250", 250],
+  ["DICT_5X5_50", "DICT_5X5_250", 50], ["DICT_5X5_100", "DICT_5X5_250", 100], ["DICT_5X5_250", "DICT_5X5_250", 250],
+  ["DICT_6X6_50", "DICT_6X6_250", 50], ["DICT_6X6_100", "DICT_6X6_250", 100], ["DICT_6X6_250", "DICT_6X6_250", 250],
+  ["DICT_ARUCO_ORIGINAL", "DICT_ARUCO_ORIGINAL", 1024],
+];
+
+function codeToBits(hex, n) {
+  const s = BigInt("0x" + hex).toString(2).padStart(n, "0");
+  const bits = new Uint8Array(n);
+  for (let i = 0; i < n; i++) bits[i] = s.charCodeAt(i) === 49 ? 1 : 0;
+  return bits;
+}
+function rotCW(bits, s) { // rotate s×s matrix 90° clockwise
+  const out = new Uint8Array(s * s);
+  for (let r = 0; r < s; r++) for (let c = 0; c < s; c++) out[r * s + c] = bits[(s - 1 - c) * s + r];
+  return out;
+}
+function bitsKey(bits) { let k = 0; for (let i = 0; i < bits.length; i++) k = k * 2 + bits[i]; return k; }
+
+function buildDictionary(optName) {
+  const opt = DICT_OPTIONS.find(o => o[0] === optName);
+  const base = DICT_DATA[opt[1]];
+  const s = base.size, n = s * s, count = Math.min(opt[2], base.codes.length);
+  const ids = [], lookup = new Map();
+  for (let id = 0; id < count; id++) {
+    let b = codeToBits(base.codes[id], n);
+    const rots = [];
+    for (let k = 0; k < 4; k++) {
+      rots.push(b);
+      const key = bitsKey(b);
+      if (!lookup.has(key)) lookup.set(key, { id, rot: k });
+      b = rotCW(b, s);
+    }
+    ids.push(rots);
+  }
+  return { name: optName, size: s, count, ids, lookup };
+}
+
+// ---------------------------------------------------------------------------
+// Detector: grayscale → adaptive threshold (integral image) → Suzuki border
+// following → polygon approximation → quad filter → perspective bit sampling
+// → dictionary lookup (4 rotations) → optional sub-pixel line-fit corners.
+// ---------------------------------------------------------------------------
+class ArucoDetector {
+  constructor() { this.w = 0; this.h = 0; this.cbufX = new Int32Array(1 << 16); }
+
+  _alloc(w, h) {
+    if (w === this.w && h === this.h) return;
+    this.w = w; this.h = h;
+    this.gray = new Uint8Array(w * h);
+    this.integ = new Int32Array((w + 1) * (h + 1));
+    this.bin = new Int8Array(w * h);
+    this.cbuf = new Int32Array(Math.max(4096, 4 * (w + h) * 4));
+  }
+
+  detect(rgba, w, h, dict, o) {
+    this._alloc(w, h);
+    const T = {}; let t = performance.now(), t2;
+    const gray = this.gray, n = w * h;
+    for (let i = 0, j = 0; i < n; i++, j += 4) gray[i] = (rgba[j] * 77 + rgba[j + 1] * 150 + rgba[j + 2] * 29) >> 8;
+    t2 = performance.now(); T.gray = t2 - t; t = t2;
+
+    const win = o.win > 0 ? (o.win | 1) : (Math.max(7, Math.round(Math.min(w, h) / 40)) | 1);
+    this._threshold(w, h, win, o.C);
+    t2 = performance.now(); T.thresh = t2 - t; t = t2;
+
+    const minPts = Math.max(12, o.minPerimeter | 0), maxPts = 4 * (w + h);
+    const contours = this._findContours(w, h, minPts, maxPts);
+    t2 = performance.now(); T.contours = t2 - t; t = t2;
+
+    const markers = [], rejected = [];
+    for (const ct of contours) {
+      const quad = this._quadFromContour(ct, w, h, o.refine);
+      if (!quad) continue;
+      const res = this._decode(quad, w, h, dict, o.maxErr);
+      if (res) {
+        // reorder corners so corner 0 is the marker's own top-left (OpenCV convention)
+        const k = res.rot, c = [];
+        for (let i = 0; i < 4; i++) { const q = (i + k) % 4; c.push(quad[2 * q], quad[2 * q + 1]); }
+        markers.push({ id: res.id, corners: c, perim: ct.n, errors: res.errors });
+      } else rejected.push(quad);
+    }
+    // de-duplicate (same marker found on nested contours): keep the largest
+    markers.sort((a, b) => b.perim - a.perim);
+    const out = [];
+    const ctr = m => [(m.corners[0] + m.corners[4]) / 2, (m.corners[1] + m.corners[5]) / 2];
+    for (const m of markers) {
+      const [x, y] = ctr(m);
+      if (!out.some(o => o.id === m.id && Math.hypot(ctr(o)[0] - x, ctr(o)[1] - y) < o.perim / 8)) out.push(m);
+    }
+    t2 = performance.now(); T.decode = t2 - t;
+    return { markers: out, rejected, timing: T, win, nContours: contours.length };
+  }
+
+  _threshold(w, h, win, C) {
+    const g = this.gray, I = this.integ, B = this.bin, W1 = w + 1;
+    for (let y = 0; y < h; y++) {
+      let row = 0; const o1 = (y + 1) * W1, o0 = y * W1, gy = y * w;
+      for (let x = 0; x < w; x++) { row += g[gy + x]; I[o1 + x + 1] = I[o0 + x + 1] + row; }
+    }
+    const r = win >> 1;
+    for (let y = 0; y < h; y++) {
+      const y0 = y - r < 0 ? 0 : y - r, y1 = y + r + 1 > h ? h : y + r + 1, dy = y1 - y0;
+      const a0 = y0 * W1, a1 = y1 * W1, gy = y * w;
+      for (let x = 0; x < w; x++) {
+        const x0 = x - r < 0 ? 0 : x - r, x1 = x + r + 1 > w ? w : x + r + 1;
+        const cnt = dy * (x1 - x0);
+        const sum = I[a1 + x1] - I[a0 + x1] - I[a1 + x0] + I[a0 + x0];
+        B[gy + x] = g[gy + x] * cnt < sum - C * cnt ? 1 : 0;
+      }
+    }
+    // zero frame border so contour tracing never leaves the image
+    for (let x = 0; x < w; x++) { B[x] = 0; B[(h - 1) * w + x] = 0; }
+    for (let y = 0; y < h; y++) { B[y * w] = 0; B[y * w + w - 1] = 0; }
+  }
+
+  // Suzuki–Abe border following. Only outer borders of dark regions are kept.
+  _findContours(w, h, minPts, maxPts) {
+    const img = this.bin;
+    const off = [1, -w + 1, -w, -w - 1, -1, w - 1, w, w + 1]; // E, NE, N, NW, W, SW, S, SE (counter-clockwise)
+    const out = [];
+    let buf = this.cbuf;
+    for (let y = 1; y < h - 1; y++) {
+      let p = y * w + 1;
+      for (let x = 1; x < w - 1; x++, p++) {
+        const f = img[p];
+        if (f === 0) continue;
+        let outer = false, fromDir;
+        if (f === 1 && img[p - 1] === 0) { outer = true; fromDir = 4; }
+        else if (f >= 1 && img[p + 1] === 0) { fromDir = 0; }
+        else continue;
+
+        // 3.1 clockwise search for a non-zero neighbour starting at "from"
+        let d1 = -1;
+        for (let k = 0; k < 8; k++) { const d = (fromDir - k + 8) & 7; if (img[p + off[d]] !== 0) { d1 = d; break; } }
+        if (d1 < 0) { img[p] = -2; continue; } // isolated pixel
+        const p1 = p + off[d1];
+        let p3 = p, dd = d1, len = 0, guard = 0;
+        // 3.3 – 3.5
+        while (true) {
+          if (len >= buf.length) { const nb = new Int32Array(buf.length * 2); nb.set(buf); buf = this.cbuf = nb; }
+          buf[len++] = p3;
+          let p4 = -1, d4 = 0, eastZero = false;
+          for (let k = 1; k <= 8; k++) {
+            const d = (dd + k) & 7, q = p3 + off[d];
+            if (img[q] !== 0) { p4 = q; d4 = d; break; }
+            if (d === 0) eastZero = true;
+          }
+          if (eastZero) img[p3] = -2; else if (img[p3] === 1) img[p3] = 2;
+          if (p4 === p && p3 === p1) break;
+          if (++guard > 4 * w * h) break;
+          dd = (d4 + 4) & 7; p3 = p4;
+        }
+        if (outer && len >= minPts && len <= maxPts) {
+          const xs = new Float32Array(len), ys = new Float32Array(len);
+          for (let i = 0; i < len; i++) { const q = buf[i]; const yy = (q / w) | 0; ys[i] = yy; xs[i] = q - yy * w; } // OpenCV convention: pixel centre = integer coordinate
+          out.push({ xs, ys, n: len });
+        }
+      }
+    }
+    return out;
+  }
+
+  _quadFromContour(ct, w, h, refine) {
+    const { xs, ys, n } = ct;
+    const idx = approxPolyClosed(xs, ys, n, 0.04 * n);
+    if (idx.length !== 4) return null;
+    let q = [];
+    for (const i of idx) q.push(xs[i], ys[i]);
+    if (!isConvexQuad(q)) return null;
+    const minSide = 0.05 * n;
+    for (let i = 0; i < 4; i++) {
+      const j = (i + 1) % 4;
+      if (Math.hypot(q[2 * j] - q[2 * i], q[2 * j + 1] - q[2 * i + 1]) < minSide) return null;
+    }
+    if (refine) { const rq = refineCorners(xs, ys, n, idx, q); if (rq) q = rq; }
+    // corner order clockwise on screen (y down)
+    const cross = (q[2] - q[0]) * (q[5] - q[1]) - (q[3] - q[1]) * (q[4] - q[0]);
+    if (cross < 0) q = [q[0], q[1], q[6], q[7], q[4], q[5], q[2], q[3]];
+    for (let i = 0; i < 4; i++) if (q[2 * i] < 1 || q[2 * i + 1] < 1 || q[2 * i] > w - 1 || q[2 * i + 1] > h - 1) return null;
+    return q;
+  }
+
+  _decode(q, w, h, dict, maxErr) {
+    const s = dict.size, G = s + 2, H = squareToQuad(q), g = this.gray;
+    const cells = new Float32Array(G * G);
+    const subs = [-0.25, 0, 0.25];
+    for (let r = 0; r < G; r++) for (let c = 0; c < G; c++) {
+      let sum = 0;
+      for (const sv of subs) for (const su of subs) {
+        const u = (c + 0.5 + su) / G, v = (r + 0.5 + sv) / G;
+        const den = H[6] * u + H[7] * v + 1;
+        let X = Math.round((H[0] * u + H[1] * v + H[2]) / den), Y = Math.round((H[3] * u + H[4] * v + H[5]) / den);
+        if (X < 0) X = 0; else if (X >= w) X = w - 1;
+        if (Y < 0) Y = 0; else if (Y >= h) Y = h - 1;
+        sum += g[Y * w + X];
+      }
+      cells[r * G + c] = sum / 9;
+    }
+    const thr = otsu(cells);
+    if (thr === null) return null;
+    // border must be black
+    let bErr = 0;
+    for (let i = 0; i < G; i++) {
+      if (cells[i] >= thr) bErr++;
+      if (cells[(G - 1) * G + i] >= thr) bErr++;
+      if (i > 0 && i < G - 1) { if (cells[i * G] >= thr) bErr++; if (cells[i * G + G - 1] >= thr) bErr++; }
+    }
+    if (bErr > Math.max(1, Math.floor((4 * G - 4) * 0.1))) return null;
+    const bits = new Uint8Array(s * s);
+    for (let r = 0; r < s; r++) for (let c = 0; c < s; c++) bits[r * s + c] = cells[(r + 1) * G + c + 1] >= thr ? 1 : 0;
+    const hit = dict.lookup.get(bitsKey(bits));
+    if (hit) return { id: hit.id, rot: hit.rot, errors: 0 };
+    if (maxErr > 0) {
+      let best = null, bestD = maxErr + 1;
+      for (let id = 0; id < dict.count; id++) {
+        const rots = dict.ids[id];
+        for (let k = 0; k < 4; k++) {
+          const b = rots[k]; let d = 0;
+          for (let i = 0; i < b.length && d < bestD; i++) if (b[i] !== bits[i]) d++;
+          if (d < bestD) { bestD = d; best = { id, rot: k, errors: d }; }
+        }
+      }
+      return best;
+    }
+    return null;
+  }
+}
+
+function otsu(vals) {
+  let lo = 255, hi = 0;
+  for (const v of vals) { if (v < lo) lo = v; if (v > hi) hi = v; }
+  if (hi - lo < 20) return null; // not enough contrast
+  const sorted = Array.from(vals).sort((a, b) => a - b), n = sorted.length;
+  let total = 0; for (const v of sorted) total += v;
+  let sumB = 0, best = -1, thr = (lo + hi) / 2;
+  for (let i = 0; i < n - 1; i++) {
+    sumB += sorted[i];
+    const wB = i + 1, wF = n - wB, mB = sumB / wB, mF = (total - sumB) / wF;
+    const between = wB * wF * (mB - mF) * (mB - mF);
+    if (between > best) { best = between; thr = (sorted[i] + sorted[i + 1]) / 2; }
+  }
+  return thr;
+}
+
+function approxPolyClosed(xs, ys, n, eps) {
+  // farthest point from p0, then farthest from that: robust start for closed DP
+  let a = 0, b = 0, bd = -1;
+  for (let i = 0; i < n; i++) { const d = (xs[i] - xs[0]) ** 2 + (ys[i] - ys[0]) ** 2; if (d > bd) { bd = d; b = i; } }
+  bd = -1; a = b;
+  for (let i = 0; i < n; i++) { const d = (xs[i] - xs[b]) ** 2 + (ys[i] - ys[b]) ** 2; if (d > bd) { bd = d; a = i; } }
+  if (a === b) return [];
+  const keep = new Set([a, b]);
+  const stack = [[a, b], [b, a]];
+  while (stack.length) {
+    const [i, j] = stack.pop();
+    const len = (j - i + n) % n;
+    if (len < 2) continue;
+    const sx = xs[i], sy = ys[i], ex = xs[j], ey = ys[j];
+    const dx = ex - sx, dy = ey - sy, L = Math.hypot(dx, dy) || 1;
+    let md = -1, mk = -1;
+    for (let t = 1; t < len; t++) {
+      const k = (i + t) % n;
+      const d = Math.abs(dx * (ys[k] - sy) - dy * (xs[k] - sx)) / L;
+      if (d > md) { md = d; mk = k; }
+    }
+    if (md > eps) { keep.add(mk); stack.push([i, mk], [mk, j]); if (keep.size > 8) return []; }
+  }
+  return Array.from(keep).sort((p, q) => p - q);
+}
+
+function isConvexQuad(q) {
+  let sign = 0;
+  for (let i = 0; i < 4; i++) {
+    const a = i, b = (i + 1) % 4, c = (i + 2) % 4;
+    const cr = (q[2 * b] - q[2 * a]) * (q[2 * c + 1] - q[2 * b + 1]) - (q[2 * b + 1] - q[2 * a + 1]) * (q[2 * c] - q[2 * b]);
+    if (Math.abs(cr) < 1e-6) return false;
+    const sg = cr > 0 ? 1 : -1;
+    if (sign === 0) sign = sg; else if (sg !== sign) return false;
+  }
+  return true;
+}
+
+// Fit a line to each side's contour points (excluding corners) and intersect.
+function refineCorners(xs, ys, n, idx, q) {
+  let cx = 0, cy = 0; for (let i = 0; i < 4; i++) { cx += q[2 * i]; cy += q[2 * i + 1]; } cx /= 4; cy /= 4;
+  const lines = [];
+  for (let s = 0; s < 4; s++) {
+    const i0 = idx[s], i1 = idx[(s + 1) % 4], m = (i1 - i0 + n) % n;
+    const skip = Math.max(1, Math.floor(m * 0.12));
+    if (m - 2 * skip < 3) return null;
+    let mx = 0, my = 0, cnt = 0;
+    for (let t = skip; t <= m - skip; t++) { const k = (i0 + t) % n; mx += xs[k]; my += ys[k]; cnt++; }
+    mx /= cnt; my /= cnt;
+    let sxx = 0, syy = 0, sxy = 0;
+    for (let t = skip; t <= m - skip; t++) { const k = (i0 + t) % n; const dx = xs[k] - mx, dy = ys[k] - my; sxx += dx * dx; syy += dy * dy; sxy += dx * dy; }
+    const ang = 0.5 * Math.atan2(2 * sxy, sxx - syy);
+    const ux = Math.cos(ang), uy = Math.sin(ang);
+    // contour runs through centres of the dark edge pixels: shift the line 0.5 px outwards
+    let nx = -uy, ny = ux;
+    if (nx * (mx - cx) + ny * (my - cy) < 0) { nx = -nx; ny = -ny; }
+    lines.push([mx + 0.5 * nx, my + 0.5 * ny, ux, uy]);
+  }
+  const out = [];
+  for (let s = 0; s < 4; s++) {
+    const A = lines[(s + 3) % 4], B = lines[s]; // corner idx[s] is between side s-1 and side s
+    const den = A[2] * B[3] - A[3] * B[2];
+    if (Math.abs(den) < 1e-6) return null;
+    const t = ((B[0] - A[0]) * B[3] - (B[1] - A[1]) * B[2]) / den;
+    const x = A[0] + t * A[2], y = A[1] + t * A[3];
+    if (Math.hypot(x - q[2 * s], y - q[2 * s + 1]) > Math.max(3, 0.03 * n)) return null;
+    out.push(x, y);
+  }
+  return out;
+}
+
+// Homography mapping unit square (0,0),(1,0),(1,1),(0,1) → quad corners.
+function squareToQuad(q) {
+  const [x0, y0, x1, y1, x2, y2, x3, y3] = q;
+  const dx1 = x1 - x2, dx2 = x3 - x2, dx3 = x0 - x1 + x2 - x3;
+  const dy1 = y1 - y2, dy2 = y3 - y2, dy3 = y0 - y1 + y2 - y3;
+  if (Math.abs(dx3) < 1e-9 && Math.abs(dy3) < 1e-9) return [x1 - x0, x3 - x0, x0, y1 - y0, y3 - y0, y0, 0, 0];
+  const den = dx1 * dy2 - dx2 * dy1;
+  const g = (dx3 * dy2 - dx2 * dy3) / den, h = (dx1 * dy3 - dx3 * dy1) / den;
+  return [x1 - x0 + g * x1, x3 - x0 + h * x3, x0, y1 - y0 + g * y1, y3 - y0 + h * y3, y0, g, h];
+}
+
+function markerGeometry(c) {
+  // centre = intersection of diagonals (correct under perspective)
+  const [x0, y0, x1, y1, x2, y2, x3, y3] = c;
+  const d1x = x2 - x0, d1y = y2 - y0, d2x = x3 - x1, d2y = y3 - y1;
+  const den = d1x * d2y - d1y * d2x;
+  let cx, cy;
+  if (Math.abs(den) > 1e-9) { const t = ((x1 - x0) * d2y - (y1 - y0) * d2x) / den; cx = x0 + t * d1x; cy = y0 + t * d1y; }
+  else { cx = (x0 + x1 + x2 + x3) / 4; cy = (y0 + y1 + y2 + y3) / 4; }
+  const tx = (x0 + x1) / 2, ty = (y0 + y1) / 2;
+  const theta = Math.atan2(-(ty - cy), tx - cx) * 180 / Math.PI;
+  const side = (Math.hypot(x1 - x0, y1 - y0) + Math.hypot(x2 - x1, y2 - y1) + Math.hypot(x3 - x2, y3 - y2) + Math.hypot(x0 - x3, y0 - y3)) / 4;
+  return { cx, cy, theta, side };
+}
+
+// ---------------------------------------------------------------------------
+// Statistics helpers
+// ---------------------------------------------------------------------------
+class Ring {
+  constructor(n) { this.a = new Float64Array(n); this.n = n; this.i = 0; this.len = 0; }
+  push(v) { this.a[this.i] = v; this.i = (this.i + 1) % this.n; if (this.len < this.n) this.len++; }
+  values() { const out = new Array(this.len); for (let k = 0; k < this.len; k++) out[k] = this.a[(this.i - this.len + k + this.n) % this.n]; return out; }
+  clear() { this.i = 0; this.len = 0; }
+}
+function summary(vals) {
+  const v = vals.filter(x => Number.isFinite(x));
+  if (!v.length) return null;
+  const s = v.slice().sort((a, b) => a - b), n = s.length;
+  const pct = p => s[Math.min(n - 1, Math.max(0, Math.round(p * (n - 1))))];
+  return { avg: v.reduce((a, b) => a + b, 0) / n, p50: pct(0.5), p95: pct(0.95), max: s[n - 1], min: s[0], n };
+}
+const fmt = (v, d = 1) => (v === null || v === undefined || !Number.isFinite(v)) ? "–" : v.toFixed(d);
+
+// ---------------------------------------------------------------------------
+// App state
+// ---------------------------------------------------------------------------
+const $ = id => document.getElementById(id);
+const video = $("video"), view = $("view"), vctx = view.getContext("2d");
+const proc = document.createElement("canvas");
+const pctx = proc.getContext("2d", { willReadFrequently: true });
+const detector = new ArucoDetector();
+let dict = null, stream = null, track = null, running = false, paused = false;
+let rvfcHandle = null, rafHandle = null, lastVideoTime = -1;
+let lastFrameStamp = null, lastPresented = null, droppedFrames = 0, processedFrames = 0, cameraFrames = 0;
+let lastResult = null, lastProcSize = [0, 0], lastScale = 1;
+const hasRVFC = "requestVideoFrameCallback" in HTMLVideoElement.prototype;
+
+const N = 600;
+const S = {
+  interval: new Ring(N), grab: new Ring(N), gray: new Ring(N), thresh: new Ring(N), contours: new Ring(N),
+  decode: new Ring(N), detect: new Ring(N), draw: new Ring(N), pipeline: new Ring(N), age: new Ring(N),
+  latency: new Ring(N), markers: new Ring(N), procStamp: new Ring(N), camStamp: new Ring(N),
+};
+const tracks = new Map(); // id -> {hist: Ring of x, y, present}
+const csvRows = [];
+let captureTimeSeen = false;
+
+function resetStats() {
+  for (const k in S) S[k].clear();
+  tracks.clear(); csvRows.length = 0; droppedFrames = 0; processedFrames = 0; cameraFrames = 0;
+  lastFrameStamp = null; lastPresented = null;
+}
+
+// ---------------------------------------------------------------------------
+// Camera
+// ---------------------------------------------------------------------------
+function setStatus(text, cls = "") { const p = $("statusPill"); p.textContent = text; p.className = "pill " + cls; }
+
+async function startCamera() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    setStatus("camera API unavailable", "err");
+    $("placeholder").innerHTML = `<div style="color:var(--critical);font-size:15px">Camera access is not available in this context.</div>
+      <div>Browsers only allow the camera on <b>https://</b>, <b>http://localhost</b> or a local <b>file://</b> page (Chrome/Edge/Firefox on desktop).
+      On phones and tablets, serve the page over https (e.g. a static https host, or an https server on your PC).</div>`;
+    return;
+  }
+  stopCamera();
+  const [w, h] = $("selRes").value.split("x").map(Number);
+  const fps = Number($("selFps").value);
+  const devId = $("selDevice").value;
+  const constraints = {
+    audio: false,
+    video: {
+      width: { ideal: w }, height: { ideal: h }, frameRate: { ideal: fps },
+      ...(devId ? { deviceId: { exact: devId } } : { facingMode: { ideal: $("selFacing").value } }),
+    },
+  };
+  setStatus("starting…");
+  try {
+    stream = await navigator.mediaDevices.getUserMedia(constraints);
+  } catch (e) {
+    setStatus("camera error", "err");
+    $("placeholder").innerHTML = `<div style="color:var(--critical);font-size:15px">${e.name}: ${e.message}</div><div>Check the browser's camera permission, or try a lower resolution / frame rate.</div>`;
+    return;
+  }
+  track = stream.getVideoTracks()[0];
+  video.srcObject = stream;
+  await video.play().catch(() => {});
+  await new Promise(r => video.videoWidth ? r() : video.addEventListener("loadedmetadata", r, { once: true }));
+  $("placeholder").style.display = "none";
+  running = true;
+  resetStats();
+  $("btnStart").disabled = true; $("btnStop").disabled = false;
+  setStatus("running", "ok");
+  await listDevices();
+  setupExposure();
+  updateCamInfo();
+  scheduleFrame();
+}
+
+function stopCamera() {
+  running = false;
+  if (rvfcHandle !== null && video.cancelVideoFrameCallback) video.cancelVideoFrameCallback(rvfcHandle);
+  if (rafHandle !== null) cancelAnimationFrame(rafHandle);
+  rvfcHandle = rafHandle = null;
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = null; track = null;
+  $("btnStart").disabled = false; $("btnStop").disabled = true;
+  setStatus("idle");
+}
+
+async function listDevices() {
+  try {
+    const devs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === "videoinput");
+    const sel = $("selDevice"), cur = track ? track.getSettings().deviceId : sel.value;
+    sel.innerHTML = `<option value="">Default</option>` + devs.map((d, i) => `<option value="${d.deviceId}">${d.label || "Camera " + (i + 1)}</option>`).join("");
+    if (cur && devs.some(d => d.deviceId === cur)) sel.value = cur;
+  } catch (_) {}
+}
+
+function setupExposure() {
+  const row = $("exposureRow");
+  row.style.display = "none";
+  if (!track || !track.getCapabilities) return;
+  const caps = track.getCapabilities();
+  if (!caps.exposureTime || !caps.exposureMode || !caps.exposureMode.includes("manual")) return;
+  const rng = $("rngExposure");
+  rng.min = caps.exposureTime.min; rng.max = caps.exposureTime.max; rng.step = caps.exposureTime.step || 1;
+  const st = track.getSettings();
+  rng.value = st.exposureTime || caps.exposureTime.min;
+  $("lblExposure").textContent = st.exposureMode === "manual" ? (rng.value / 10).toFixed(1) + " ms" : "auto";
+  row.style.display = "";
+}
+$("rngExposure").addEventListener("input", async e => {
+  if (!track) return;
+  const v = Number(e.target.value);
+  try { await track.applyConstraints({ advanced: [{ exposureMode: "manual", exposureTime: v }] }); $("lblExposure").textContent = (v / 10).toFixed(1) + " ms"; } catch (_) {}
+  updateCamInfo();
+});
+$("btnExpAuto").addEventListener("click", async () => {
+  if (!track) return;
+  try { await track.applyConstraints({ advanced: [{ exposureMode: "continuous" }] }); $("lblExposure").textContent = "auto"; } catch (_) {}
+  updateCamInfo();
+});
+
+function updateCamInfo() {
+  if (!track) { $("camInfo").innerHTML = ""; return; }
+  const s = track.getSettings();
+  const rows = [
+    ["Camera", track.label || "–"],
+    ["Delivered size", `${video.videoWidth} × ${video.videoHeight}`],
+    ["Reported FPS", s.frameRate ? fmt(s.frameRate, 1) : "–"],
+    ["Exposure", s.exposureMode ? s.exposureMode + (s.exposureTime ? ` (${(s.exposureTime / 10).toFixed(1)} ms)` : "") : "–"],
+    ["Frame timing API", hasRVFC ? "requestVideoFrameCallback" : "requestAnimationFrame (approx.)"],
+    ["Capture timestamps", captureTimeSeen ? "yes (true capture → result latency)" : "not exposed by browser"],
+  ];
+  $("camInfo").innerHTML = rows.map(([k, v]) => `<div>${k}</div><div>${v}</div>`).join("");
+}
+
+// ---------------------------------------------------------------------------
+// Frame loop
+// ---------------------------------------------------------------------------
+function scheduleFrame() {
+  if (!running) return;
+  if (hasRVFC) rvfcHandle = video.requestVideoFrameCallback(onVideoFrame);
+  else rafHandle = requestAnimationFrame(onAnimFrame);
+}
+function onVideoFrame(now, meta) {
+  if (!running) return;
+  scheduleFrame();
+  processFrame(meta);
+}
+function onAnimFrame() {
+  if (!running) return;
+  scheduleFrame();
+  if (video.currentTime === lastVideoTime) return;
+  lastVideoTime = video.currentTime;
+  processFrame(null);
+}
+
+function readOptions() {
+  return {
+    win: Number($("inWin").value) || 0, C: Number($("inC").value) || 0,
+    minPerimeter: Number($("inMinPer").value) || 40, maxErr: Number($("selErr").value) || 0,
+    refine: $("chkRefine").checked,
+  };
+}
+
+function processFrame(meta) {
+  if (paused) return;
+  const t0 = performance.now();
+  const vw = video.videoWidth, vh = video.videoHeight;
+  if (!vw || !vh) return;
+  const scale = Number($("selScale").value);
+  const pw = Math.max(16, Math.round(vw * scale)), ph = Math.max(16, Math.round(vh * scale));
+  if (proc.width !== pw || proc.height !== ph) { proc.width = pw; proc.height = ph; }
+  if (view.width !== pw || view.height !== ph) { view.width = pw; view.height = ph; resizeStage(vw, vh); }
+  lastProcSize = [pw, ph]; lastScale = pw / vw;
+
+  // frame bookkeeping
+  let captureTime = null;
+  if (meta) {
+    if (typeof meta.captureTime === "number" && meta.captureTime > 0) { captureTime = meta.captureTime; if (!captureTimeSeen) { captureTimeSeen = true; updateCamInfo(); } }
+    if (lastPresented !== null) {
+      const delta = meta.presentedFrames - lastPresented;
+      if (delta > 1) droppedFrames += delta - 1;
+      cameraFrames += Math.max(1, delta);
+    } else cameraFrames++;
+    lastPresented = meta.presentedFrames;
+  } else cameraFrames++;
+  const stamp = captureTime ?? t0;
+  if (lastFrameStamp !== null) S.interval.push(stamp - lastFrameStamp);
+  lastFrameStamp = stamp;
+
+  // 1) grab pixels
+  pctx.drawImage(video, 0, 0, pw, ph);
+  const img = pctx.getImageData(0, 0, pw, ph);
+  const t1 = performance.now();
+
+  // 2) detect
+  const res = detector.detect(img.data, pw, ph, dict, readOptions());
+  const t2 = performance.now();
+  const inv = vw / pw;
+  for (const m of res.markers) {
+    m.cornersFull = m.corners.map(v => v * inv);
+    Object.assign(m, markerGeometry(m.cornersFull));
+  }
+  lastResult = res;
+
+  // 3) draw
+  drawFrame(res, img, pw, ph);
+  const t3 = performance.now();
+
+  // stats
+  processedFrames++;
+  S.procStamp.push(t3); S.camStamp.push(stamp);
+  S.grab.push(t1 - t0); S.gray.push(res.timing.gray); S.thresh.push(res.timing.thresh);
+  S.contours.push(res.timing.contours); S.decode.push(res.timing.decode); S.detect.push(t2 - t1);
+  S.draw.push(t3 - t2); S.pipeline.push(t3 - t0);
+  S.age.push(captureTime !== null ? t0 - captureTime : NaN);
+  S.latency.push(captureTime !== null ? t2 - captureTime : NaN);
+  S.markers.push(res.markers.length);
+  updateTracks(res.markers);
+  if (csvRows.length < 20000) csvRows.push([t0.toFixed(2), captureTime !== null ? captureTime.toFixed(2) : "", (t1 - t0).toFixed(3), res.timing.gray.toFixed(3), res.timing.thresh.toFixed(3), res.timing.contours.toFixed(3), res.timing.decode.toFixed(3), (t3 - t2).toFixed(3), (t3 - t0).toFixed(3), captureTime !== null ? (t2 - captureTime).toFixed(3) : "", res.markers.length, res.markers.map(m => `${m.id}:${m.cx.toFixed(1)}:${m.cy.toFixed(1)}:${m.theta.toFixed(1)}`).join(" ")]);
+
+  sendSocket(res.markers, captureTime, vw, vh);
+  flashOnDetection(res.markers, t2, captureTime);
+}
+
+function resizeStage(vw, vh) {
+  const stage = $("stage");
+  stage.style.aspectRatio = `${vw} / ${vh}`;
+  stage.style.width = `min(100%, calc(72vh * ${vw / vh}))`;
+}
+
+function drawFrame(res, img, pw, ph) {
+  const mode = $("selView").value;
+  if (mode === "processed") vctx.drawImage(proc, 0, 0);
+  else if (mode === "threshold") {
+    const out = vctx.createImageData(pw, ph), b = detector.bin, d = out.data;
+    for (let i = 0, j = 0; i < b.length; i++, j += 4) { const v = b[i] !== 0 ? 0 : 255; d[j] = d[j + 1] = d[j + 2] = v; d[j + 3] = 255; }
+    vctx.putImageData(out, 0, 0);
+  } else vctx.clearRect(0, 0, pw, ph);
+
+  const mirror = $("chkMirror").checked;
+  const lw = Math.max(1.5, pw / 500), fs = Math.max(11, Math.round(pw / 55));
+  if ($("chkCand").checked) {
+    vctx.strokeStyle = "rgba(235,98,99,.8)"; vctx.lineWidth = lw * 0.7;
+    for (const q of res.rejected) { vctx.beginPath(); vctx.moveTo(q[0], q[1]); for (let i = 1; i < 4; i++) vctx.lineTo(q[2 * i], q[2 * i + 1]); vctx.closePath(); vctx.stroke(); }
+  }
+  for (const m of res.markers) {
+    const c = m.corners;
+    vctx.lineWidth = lw; vctx.strokeStyle = "#0aac23";
+    vctx.beginPath(); vctx.moveTo(c[0], c[1]); for (let i = 1; i < 4; i++) vctx.lineTo(c[2 * i], c[2 * i + 1]); vctx.closePath(); vctx.stroke();
+    vctx.fillStyle = "#eb6263"; vctx.beginPath(); vctx.arc(c[0], c[1], lw * 2.2, 0, Math.PI * 2); vctx.fill();
+    const cx = m.cx * lastScale, cy = m.cy * lastScale;
+    const tx = (c[0] + c[2]) / 2, ty = (c[1] + c[3]) / 2;
+    vctx.strokeStyle = "#338ced"; vctx.lineWidth = lw * 1.3;
+    vctx.beginPath(); vctx.moveTo(cx, cy); vctx.lineTo(cx + (tx - cx) * 1.6, cy + (ty - cy) * 1.6); vctx.stroke();
+    vctx.fillStyle = "#338ced"; vctx.beginPath(); vctx.arc(cx, cy, lw * 1.8, 0, Math.PI * 2); vctx.fill();
+    const label = `id ${m.id}`;
+    vctx.save();
+    vctx.translate(cx, cy - m.side * lastScale * 0.55 - 4);
+    if (mirror) vctx.scale(-1, 1);
+    vctx.font = `600 ${fs}px system-ui, sans-serif`; vctx.textAlign = "center"; vctx.textBaseline = "bottom";
+    const tw = vctx.measureText(label).width;
+    vctx.fillStyle = "rgba(0,0,0,.65)"; vctx.fillRect(-tw / 2 - 4, -fs - 2, tw + 8, fs + 4);
+    vctx.fillStyle = "#fff"; vctx.fillText(label, 0, 0);
+    vctx.restore();
+  }
+}
+
+function updateTracks(markers) {
+  const present = new Map(markers.map(m => [m.id, m]));
+  for (const m of markers) if (!tracks.has(m.id)) tracks.set(m.id, { x: new Ring(120), y: new Ring(120), seen: new Ring(120), last: null });
+  for (const [id, tr] of tracks) {
+    const m = present.get(id);
+    tr.seen.push(m ? 1 : 0);
+    if (m) { tr.x.push(m.cx); tr.y.push(m.cy); tr.last = m; }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// UI refresh (4 Hz, so DOM work does not disturb measurements)
+// ---------------------------------------------------------------------------
+const STAGES = [
+  ["interval", "Camera frame interval"], ["grab", "Grab frame (draw + read pixels)"], ["gray", "Grayscale"],
+  ["thresh", "Adaptive threshold"], ["contours", "Contour tracing"], ["decode", "Quad fit + decode"],
+  ["detect", "Detector total"], ["draw", "Draw overlay"], ["pipeline", "Processing total (grab → overlay)"],
+  ["age", "Frame age when processing starts"], ["latency", "Capture → detection result"],
+];
+
+function rate(ring, windowMs = 2000) {
+  const v = ring.values(); if (v.length < 2) return null;
+  const end = v[v.length - 1]; let k = v.length - 1;
+  while (k > 0 && end - v[k - 1] <= windowMs) k--;
+  const span = end - v[k]; return span > 0 ? (v.length - 1 - k) * 1000 / span : null;
+}
+
+function refreshUI() {
+  if (!running) return;
+  const sums = {}; for (const [k] of STAGES) sums[k] = summary(S[k].values());
+  const camFps = rate(S.camStamp) ?? (sums.interval ? 1000 / sums.interval.p50 : null);
+  const procFps = rate(S.procStamp);
+  // camera fps: use interval median (more robust if processing drops frames)
+  const camFpsMed = sums.interval ? 1000 / sums.interval.p50 : null;
+  const camShown = droppedFrames > 0 && camFpsMed ? camFpsMed : camFps;
+  $("kCamFps").innerHTML = `${fmt(camShown, 1)}<small>fps</small>`;
+  const st = track ? track.getSettings() : {};
+  $("kCamFpsHint").textContent = `${video.videoWidth}×${video.videoHeight} · requested ${$("selFps").value}` + (st.frameRate ? `, driver ${fmt(st.frameRate, 0)}` : "");
+  $("kProcFps").innerHTML = `${fmt(procFps, 1)}<small>fps</small>`;
+  $("kProcFpsHint").textContent = `${processedFrames} frames · ${droppedFrames} skipped`;
+  if (sums.pipeline) {
+    $("kProc").innerHTML = `${fmt(sums.pipeline.p50, 1)}<small>ms</small>`;
+    const budget = camShown ? 1000 / camShown : null;
+    $("kProcHint").textContent = `p95 ${fmt(sums.pipeline.p95, 1)} ms` + (budget ? ` · ${Math.round(100 * sums.pipeline.p50 / budget)} % of frame budget` : "") + ` · max ≈ ${fmt(1000 / sums.pipeline.p50, 0)} fps`;
+  }
+  if (sums.latency) {
+    $("kLat").innerHTML = `${fmt(sums.latency.p50, 1)}<small>ms</small>`;
+    $("kLatHint").textContent = `p95 ${fmt(sums.latency.p95, 1)} ms · excl. exposure & sensor readout`;
+  } else {
+    $("kLat").innerHTML = `n/a`;
+    $("kLatHint").textContent = "browser hides capture time — use the flash test";
+  }
+  const nm = lastResult ? lastResult.markers.length : 0;
+  $("kMarkers").textContent = nm;
+  $("kMarkersHint").textContent = lastResult ? `${lastResult.nContours} contours · ${lastResult.rejected.length} rejected · win ${lastResult.win}px` : "";
+
+  const tb = $("statsTable").tBodies[0];
+  tb.innerHTML = STAGES.map(([k, label]) => {
+    const s = sums[k];
+    if (!s) return `<tr><td>${label}</td><td class="dim" colspan="4">n/a</td></tr>`;
+    return `<tr><td>${label}</td><td>${fmt(s.avg, 2)}</td><td>${fmt(s.p50, 2)}</td><td>${fmt(s.p95, 2)}</td><td>${fmt(s.max, 2)}</td></tr>`;
+  }).join("");
+  $("latNote").innerHTML = captureTimeSeen
+    ? `<b>Capture → detection result</b> uses the camera frame's capture timestamp from the browser. It covers driver/USB transfer, decoding, queueing and processing, but not the exposure itself (≈ ½ exposure time) or the screen. Use the flash test for full glass-to-glass latency. Processed at ${lastProcSize[0]}×${lastProcSize[1]}.`
+    : `This browser does not expose camera capture timestamps, so only processing time is measured directly. Use the <b>End-to-end latency test</b> to measure full latency. Processed at ${lastProcSize[0]}×${lastProcSize[1]}.`;
+
+  // marker table
+  const rows = [];
+  for (const [id, tr] of [...tracks].sort((a, b) => a[0] - b[0])) {
+    const seen = tr.seen.values(), seenPct = 100 * seen.reduce((a, b) => a + b, 0) / Math.max(1, seen.length);
+    const xs = tr.x.values(), ys = tr.y.values();
+    const sx = summaryStd(xs), sy = summaryStd(ys);
+    const m = tr.last, now = lastResult && lastResult.markers.some(q => q.id === id);
+    rows.push(`<tr><td>${id}</td><td class="${now ? "" : "dim"}">${fmt(m.cx, 1)}</td><td class="${now ? "" : "dim"}">${fmt(m.cy, 1)}</td><td class="${now ? "" : "dim"}">${fmt(m.theta, 1)}</td><td>${fmt(m.side, 0)}</td><td>${fmt(seenPct, 0)}</td><td>${xs.length > 5 ? fmt(Math.hypot(sx, sy), 2) : "–"}</td></tr>`);
+  }
+  $("markerTable").tBodies[0].innerHTML = rows.length ? rows.join("") : `<tr><td colspan="7" class="dim">no markers yet</td></tr>`;
+
+  updateWsInfo();
+  drawChart();
+}
+function summaryStd(v) { if (v.length < 2) return 0; const m = v.reduce((a, b) => a + b, 0) / v.length; return Math.sqrt(v.reduce((a, b) => a + (b - m) ** 2, 0) / (v.length - 1)); }
+setInterval(refreshUI, 250);
+setInterval(() => { if (running) updateCamInfo(); }, 2000);
+
+// ---------------------------------------------------------------------------
+// Chart: three ms series on one axis, crosshair tooltip
+// ---------------------------------------------------------------------------
+const chart = $("chart"), cctx = chart.getContext("2d"), tooltip = $("tooltip");
+let hoverX = null;
+const SERIES = [
+  { key: "pipeline", label: "Processing", color: "#338ced" },
+  { key: "latency", label: "Capture → result", color: "#e76624" },
+  { key: "interval", label: "Frame interval", color: "#00a888" },
+];
+function chartData() {
+  const n = 300;
+  return SERIES.map(s => { const v = S[s.key].values(); return v.slice(Math.max(0, v.length - n)); });
+}
+function drawChart() {
+  const box = $("chartBox"), dpr = window.devicePixelRatio || 1;
+  const W = box.clientWidth, H = box.clientHeight;
+  if (chart.width !== Math.round(W * dpr) || chart.height !== Math.round(H * dpr)) { chart.width = Math.round(W * dpr); chart.height = Math.round(H * dpr); }
+  const c = cctx; c.setTransform(dpr, 0, 0, dpr, 0, 0); c.clearRect(0, 0, W, H);
+  const data = chartData();
+  const L = 40, R = 8, Tp = 8, B = 20, pw = W - L - R, ph = H - Tp - B;
+  let maxV = 10;
+  for (const d of data) for (const v of d) if (Number.isFinite(v) && v > maxV) maxV = v;
+  const p95all = summary(data.flat()); if (p95all) maxV = Math.min(maxV, Math.max(10, p95all.p95 * 1.8));
+  const step = niceStep(maxV / 4); maxV = Math.ceil(maxV / step) * step;
+  c.font = "11px system-ui, sans-serif"; c.fillStyle = "#9c9c9c"; c.strokeStyle = "#2a2c30"; c.lineWidth = 1;
+  c.textAlign = "right"; c.textBaseline = "middle";
+  for (let v = 0; v <= maxV + 1e-9; v += step) {
+    const y = Tp + ph - (v / maxV) * ph;
+    c.beginPath(); c.moveTo(L, Math.round(y) + 0.5); c.lineTo(L + pw, Math.round(y) + 0.5); c.stroke();
+    c.fillText(v.toFixed(step < 1 ? 1 : 0), L - 6, y);
+  }
+  c.textAlign = "left"; c.textBaseline = "top"; c.fillText("older", L, Tp + ph + 5);
+  c.textAlign = "right"; c.fillText("now", L + pw, Tp + ph + 5);
+  const n = 300, xOf = i => L + (i / (n - 1)) * pw;
+  data.forEach((d, si) => {
+    const off = n - d.length;
+    c.strokeStyle = SERIES[si].color; c.lineWidth = 2; c.lineJoin = "round"; c.beginPath();
+    let pen = false;
+    d.forEach((v, i) => {
+      if (!Number.isFinite(v)) { pen = false; return; }
+      const x = xOf(i + off), y = Tp + ph - Math.min(1, v / maxV) * ph;
+      if (!pen) { c.moveTo(x, y); pen = true; } else c.lineTo(x, y);
+    });
+    c.stroke();
+  });
+  // hover crosshair + tooltip
+  if (hoverX !== null && hoverX >= L && hoverX <= L + pw) {
+    const i = Math.round((hoverX - L) / pw * (n - 1));
+    const x = xOf(i);
+    c.strokeStyle = "#6b6e74"; c.lineWidth = 1; c.beginPath(); c.moveTo(Math.round(x) + 0.5, Tp); c.lineTo(Math.round(x) + 0.5, Tp + ph); c.stroke();
+    const lines = [];
+    data.forEach((d, si) => {
+      const v = d[i - (n - d.length)];
+      if (Number.isFinite(v)) {
+        const y = Tp + ph - Math.min(1, v / maxV) * ph;
+        c.fillStyle = SERIES[si].color; c.strokeStyle = "#191919"; c.lineWidth = 2;
+        c.beginPath(); c.arc(x, y, 4, 0, Math.PI * 2); c.fill(); c.stroke();
+      }
+      lines.push(`<div><span class="sw" style="background:${SERIES[si].color}"></span>${SERIES[si].label}: <b>${Number.isFinite(v) ? v.toFixed(2) + " ms" : "n/a"}</b></div>`);
+    });
+    tooltip.innerHTML = `<div style="color:#9c9c9c;margin-bottom:2px">${n - 1 - i} frames ago</div>` + lines.join("");
+    tooltip.style.display = "block";
+    const tw = tooltip.offsetWidth;
+    tooltip.style.left = (x + 12 + tw > W ? x - tw - 12 : x + 12) + "px";
+    tooltip.style.top = "8px";
+  } else tooltip.style.display = "none";
+}
+function niceStep(raw) { const p = Math.pow(10, Math.floor(Math.log10(raw))); const f = raw / p; return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10) * p; }
+$("chartBox").addEventListener("pointermove", e => { const r = chart.getBoundingClientRect(); hoverX = e.clientX - r.left; drawChart(); });
+$("chartBox").addEventListener("pointerleave", () => { hoverX = null; drawChart(); });
+
+// ---------------------------------------------------------------------------
+// Throughput benchmark
+// ---------------------------------------------------------------------------
+async function runBenchmark() {
+  if (!running || !video.videoWidth) { $("benchOut").innerHTML = `<p class="note">Start the camera first.</p>`; return; }
+  const btn = $("btnBench"); btn.disabled = true; paused = true;
+  const vw = video.videoWidth, vh = video.videoHeight;
+  const snap = document.createElement("canvas"); snap.width = vw; snap.height = vh;
+  snap.getContext("2d").drawImage(video, 0, 0);
+  const scales = [1, 0.75, 0.5, 0.33];
+  const results = [];
+  const bc = document.createElement("canvas"), bctx = bc.getContext("2d", { willReadFrequently: true });
+  const det = new ArucoDetector(), o = readOptions();
+  for (const s of scales) {
+    $("benchOut").innerHTML = `<p class="note">Running at ${Math.round(s * 100)} %…</p>`;
+    await new Promise(r => setTimeout(r, 30));
+    const w = Math.round(vw * s), h = Math.round(vh * s);
+    bc.width = w; bc.height = h; bctx.drawImage(snap, 0, 0, w, h);
+    const tg0 = performance.now(); const data = bctx.getImageData(0, 0, w, h).data; const tg = performance.now() - tg0;
+    const times = []; let found = 0; const tEnd = performance.now() + 900;
+    while (performance.now() < tEnd && times.length < 2000) {
+      const a = performance.now(); const r = det.detect(data, w, h, dict, o); times.push(performance.now() - a); found = r.markers.length;
+    }
+    const sm = summary(times);
+    results.push({ s, w, h, p50: sm.p50, p95: sm.p95, n: sm.n, found, grab: tg });
+  }
+  paused = false; btn.disabled = false;
+  $("benchOut").innerHTML = `<div class="table-scroll"><table><thead><tr><th>Resolution</th><th>p50 ms</th><th>p95 ms</th><th>max fps</th><th>markers</th></tr></thead><tbody>` +
+    results.map(r => `<tr><td>${r.w}×${r.h}</td><td>${fmt(r.p50, 2)}</td><td>${fmt(r.p95, 2)}</td><td>${fmt(1000 / r.p50, 0)}</td><td>${r.found}</td></tr>`).join("") +
+    `</tbody></table></div><p class="note">Detector only, single thread; ${results.reduce((a, r) => a + r.n, 0)} runs. The camera usually limits the frame rate long before the detector does. If fewer markers are found at low resolution, the markers are too small in the image for that scale.</p>`;
+  window.__bench = results;
+}
+
+// ---------------------------------------------------------------------------
+// End-to-end flash latency test
+// ---------------------------------------------------------------------------
+const flash = { active: false, state: "idle", tShow: null, trials: [], misses: 0, timer: null, id: 7, total: 20 };
+function markerSVG(dictName, id, extraWhiteCells = 1) {
+  const opt = DICT_OPTIONS.find(o => o[0] === dictName), base = DICT_DATA[opt[1]];
+  const s = base.size, G = s + 2, Q = extraWhiteCells, V = G + 2 * Q;
+  const bits = codeToBits(base.codes[id], s * s);
+  let rects = "";
+  for (let r = 0; r < s; r++) for (let c = 0; c < s; c++) if (bits[r * s + c]) rects += `<rect x="${c + 1 + Q}" y="${r + 1 + Q}" width="1" height="1"/>`;
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${V} ${V}" shape-rendering="crispEdges"><rect width="${V}" height="${V}" fill="#fff"/><rect x="${Q}" y="${Q}" width="${G}" height="${G}" fill="#000"/><g fill="#fff">${rects}</g></svg>`;
+}
+function startFlash() {
+  if (!running) { $("flashOut").innerHTML = `<p class="note">Start the camera first.</p>`; return; }
+  flash.id = Math.min(Number($("inFlashId").value) || 0, dict.count - 1);
+  flash.total = Math.max(3, Number($("inFlashN").value) || 20);
+  flash.trials = []; flash.misses = 0; flash.active = true;
+  $("overlayMarker").innerHTML = markerSVG(dict.name, flash.id, 0);
+  $("overlayMarker").style.visibility = "hidden";
+  $("overlay").classList.add("show");
+  if (document.documentElement.requestFullscreen) document.documentElement.requestFullscreen().catch(() => {});
+  flashNext();
+}
+function flashStatus(extra = "") {
+  const last = flash.trials.length ? flash.trials[flash.trials.length - 1].result.toFixed(0) + " ms" : "–";
+  $("overlayStatus").textContent = `Latency test · trial ${Math.min(flash.trials.length + 1, flash.total)}/${flash.total} · last ${last} · misses ${flash.misses} ${extra} · tap or Esc to stop`;
+}
+function flashNext() {
+  if (!flash.active) return;
+  if (flash.trials.length >= flash.total) return stopFlash();
+  flash.state = "wait"; flash.tShow = null; $("overlayMarker").style.visibility = "hidden"; flashStatus();
+  flash.timer = setTimeout(() => {
+    requestAnimationFrame(() => {
+      if (!flash.active) return;
+      $("overlayMarker").style.visibility = "visible";
+      flash.state = "shown";
+      requestAnimationFrame(ts => { flash.tShow = ts; }); // ≈ the vsync at which the marker was presented
+      flash.timer = setTimeout(() => { if (flash.state === "shown") { flash.misses++; flashNext(); } }, 3000);
+    });
+  }, 700 + Math.random() * 800);
+}
+function flashOnDetection(markers, tResult, captureTime) {
+  if (!flash.active || flash.state !== "shown" || flash.tShow === null) return;
+  if (!markers.some(m => m.id === flash.id)) return;
+  clearTimeout(flash.timer);
+  flash.trials.push({ result: tResult - flash.tShow, capture: captureTime !== null ? captureTime - flash.tShow : null });
+  flash.state = "idle";
+  flash.timer = setTimeout(flashNext, 200);
+}
+function stopFlash() {
+  flash.active = false; flash.state = "idle"; clearTimeout(flash.timer);
+  $("overlay").classList.remove("show");
+  if (document.fullscreenElement && document.exitFullscreen) document.exitFullscreen().catch(() => {});
+  const r = summary(flash.trials.map(t => t.result)), c = summary(flash.trials.map(t => t.capture ?? NaN));
+  if (!r) { $("flashOut").innerHTML = `<p class="note">No successful trials (${flash.misses} misses). Make sure the camera sees the screen and marker ID ${flash.id} is detected.</p>`; return; }
+  $("flashOut").innerHTML = `<div class="table-scroll"><table><thead><tr><th>Screen change → …</th><th>min</th><th>p50</th><th>p95</th><th>max</th></tr></thead><tbody>
+    <tr><td>Detection result</td><td>${fmt(r.min, 0)}</td><td>${fmt(r.p50, 0)}</td><td>${fmt(r.p95, 0)}</td><td>${fmt(r.max, 0)}</td></tr>
+    ${c ? `<tr><td>Camera capture timestamp</td><td>${fmt(c.min, 0)}</td><td>${fmt(c.p50, 0)}</td><td>${fmt(c.p95, 0)}</td><td>${fmt(c.max, 0)}</td></tr>` : ""}
+    </tbody></table></div><p class="note">${r.n} trials, ${flash.misses} misses. Includes display latency (refresh + panel response) of the screen used as stimulus. For the race setup, the relevant number is roughly this minus the display part, plus socket transfer.</p>`;
+  window.__flash = flash.trials;
+}
+$("overlay").addEventListener("click", () => { if (flash.active) stopFlash(); else $("overlay").classList.remove("show"); });
+document.addEventListener("keydown", e => { if (e.key === "Escape") { if (flash.active) stopFlash(); else $("overlay").classList.remove("show"); } });
+
+// ---------------------------------------------------------------------------
+// WebSocket output
+// ---------------------------------------------------------------------------
+let ws = null, wsSeq = 0, wsBytes = 0, wsSent = 0;
+const wsPending = new Map(), wsRtt = new Ring(300);
+function buildMessage(markers, captureTime, vw, vh) {
+  return {
+    type: "detections", seq: wsSeq, t_capture_ms: captureTime !== null ? +captureTime.toFixed(2) : null, t_sent_ms: +performance.now().toFixed(2),
+    frame: { w: vw, h: vh },
+    markers: markers.map(m => ({ id: m.id, x: +m.cx.toFixed(2), y: +m.cy.toFixed(2), theta_deg: +m.theta.toFixed(2), corners: m.cornersFull.map(v => +v.toFixed(1)) })),
+  };
+}
+let lastMsgUpdate = 0;
+function sendSocket(markers, captureTime, vw, vh) {
+  const msg = JSON.stringify(buildMessage(markers, captureTime, vw, vh));
+  wsSeq++;
+  const now = performance.now();
+  if (now - lastMsgUpdate > 500) {
+    lastMsgUpdate = now;
+    $("msgSize").textContent = new TextEncoder().encode(msg).length;
+    $("msgPreview").textContent = JSON.stringify(JSON.parse(msg), null, 1).slice(0, 1500);
+  }
+  if (ws && ws.readyState === 1) {
+    if (ws.bufferedAmount > 1 << 20) return; // don't queue if the network can't keep up
+    wsPending.set(wsSeq - 1, now);
+    if (wsPending.size > 500) wsPending.delete(wsPending.keys().next().value);
+    ws.send(msg); wsBytes += msg.length; wsSent++;
+  }
+}
+function toggleWs() {
+  if (ws) { ws.close(); return; }
+  try { ws = new WebSocket($("inWs").value.trim()); } catch (e) { $("wsState").textContent = "invalid URL"; $("wsState").className = "pill err"; ws = null; return; }
+  $("wsState").textContent = "connecting…"; $("wsState").className = "pill";
+  ws.onopen = () => { $("wsState").textContent = "connected"; $("wsState").className = "pill ok"; $("btnWs").textContent = "Disconnect"; wsRtt.clear(); wsSent = 0; wsBytes = 0; };
+  ws.onclose = () => { $("wsState").textContent = "disconnected"; $("wsState").className = "pill"; $("btnWs").textContent = "Connect"; ws = null; };
+  ws.onerror = () => { $("wsState").textContent = "error"; $("wsState").className = "pill err"; };
+  ws.onmessage = ev => {
+    const t = performance.now();
+    try { const m = JSON.parse(ev.data); if (wsPending.has(m.seq)) { wsRtt.push(t - wsPending.get(m.seq)); wsPending.delete(m.seq); } } catch (_) {}
+  };
+}
+function updateWsInfo() {
+  const r = summary(wsRtt.values());
+  $("wsInfo").innerHTML = `<div>Messages sent</div><div>${wsSent}</div><div>Data sent</div><div>${(wsBytes / 1024).toFixed(1)} KiB</div>` +
+    `<div>Round trip p50 / p95</div><div>${r ? fmt(r.p50, 2) + " / " + fmt(r.p95, 2) + " ms" : "– (server must echo)"}</div>`;
+}
+
+// ---------------------------------------------------------------------------
+// Marker generator
+// ---------------------------------------------------------------------------
+function generateMarkers() {
+  const from = Math.max(0, Number($("genFrom").value) || 0), to = Math.min(dict.count - 1, Math.max(from, Number($("genTo").value) || 0));
+  const mm = Number($("genMm").value) || 60;
+  let html = "", print = "";
+  for (let id = from; id <= to && id - from < 200; id++) {
+    const svg = markerSVG(dict.name, id, 1);
+    html += `<div class="gen-item" data-id="${id}">${svg}<div>${dict.name} · id ${id}</div></div>`;
+    print += `<div class="p-item"><div style="width:${mm * (dict.size + 4) / (dict.size + 2)}mm">${svg}</div><div>${dict.name} · id ${id} · ${mm} mm</div></div>`;
+  }
+  $("genGrid").innerHTML = html; $("printArea").innerHTML = print;
+}
+$("genGrid").addEventListener("click", e => {
+  const it = e.target.closest(".gen-item"); if (!it) return;
+  $("overlayMarker").innerHTML = markerSVG(dict.name, Number(it.dataset.id), 0);
+  $("overlayMarker").style.visibility = "visible";
+  $("overlayStatus").textContent = `${dict.name} · id ${it.dataset.id} · tap or Esc to close`;
+  $("overlay").classList.add("show");
+  if (document.documentElement.requestFullscreen) document.documentElement.requestFullscreen().catch(() => {});
+});
+
+// ---------------------------------------------------------------------------
+// Report / CSV
+// ---------------------------------------------------------------------------
+function buildReport() {
+  const lines = [];
+  const s = k => summary(S[k].values());
+  lines.push(`Hovercraft ArUco tracker benchmark — ${new Date().toISOString()}`);
+  lines.push(`Browser: ${navigator.userAgent}`);
+  lines.push(`CPU threads: ${navigator.hardwareConcurrency || "?"}, device memory: ${navigator.deviceMemory || "?"} GB, display ≈ ${fmt(displayHz, 0)} Hz`);
+  if (track) { const st = track.getSettings(); lines.push(`Camera: ${track.label} — ${video.videoWidth}x${video.videoHeight} @ requested ${$("selFps").value} fps (driver ${fmt(st.frameRate, 1)})`); }
+  lines.push(`Dictionary ${dict.name}, processing ${lastProcSize[0]}x${lastProcSize[1]}, refine ${$("chkRefine").checked}`);
+  lines.push(`Processed frames: ${processedFrames}, skipped: ${droppedFrames}, processed fps: ${fmt(rate(S.procStamp), 1)}`);
+  for (const [k, label] of STAGES) { const x = s(k); lines.push(`${label.padEnd(36)} ${x ? `avg ${fmt(x.avg, 2)}  p50 ${fmt(x.p50, 2)}  p95 ${fmt(x.p95, 2)}  max ${fmt(x.max, 2)} ms` : "n/a"}`); }
+  if (window.__bench) lines.push("Throughput: " + window.__bench.map(r => `${r.w}x${r.h}: ${fmt(r.p50, 2)} ms (${fmt(1000 / r.p50, 0)} fps)`).join(", "));
+  if (window.__flash && window.__flash.length) { const r = summary(window.__flash.map(t => t.result)); lines.push(`Flash test (screen→result): p50 ${fmt(r.p50, 0)} ms, p95 ${fmt(r.p95, 0)} ms, n=${r.n}`); }
+  for (const [id, tr] of tracks) { const seen = tr.seen.values(); lines.push(`Marker ${id}: seen ${fmt(100 * seen.reduce((a, b) => a + b, 0) / seen.length, 0)} %, jitter ${fmt(Math.hypot(summaryStd(tr.x.values()), summaryStd(tr.y.values())), 2)} px`); }
+  return lines.join("\n");
+}
+$("btnCopy").addEventListener("click", async () => {
+  const txt = buildReport();
+  try { await navigator.clipboard.writeText(txt); $("btnCopy").textContent = "Copied ✓"; }
+  catch (_) { const w = window.open("", "_blank"); if (w) { w.document.body.innerText = txt; } }
+  setTimeout(() => $("btnCopy").textContent = "Copy report", 1500);
+});
+$("btnCsv").addEventListener("click", () => {
+  const head = "t_start_ms,t_capture_ms,grab_ms,gray_ms,thresh_ms,contours_ms,decode_ms,draw_ms,pipeline_ms,capture_to_result_ms,n_markers,markers(id:x:y:theta)";
+  const blob = new Blob([head + "\n" + csvRows.map(r => r.join(",")).join("\n")], { type: "text/csv" });
+  const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = "aruco_benchmark.csv"; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+});
+
+// ---------------------------------------------------------------------------
+// Device info (display refresh, timer resolution)
+// ---------------------------------------------------------------------------
+let displayHz = null;
+(function measureDisplay() {
+  const ts = []; function f(t) { ts.push(t); if (ts.length < 61) requestAnimationFrame(f); else { const d = []; for (let i = 1; i < ts.length; i++) d.push(ts[i] - ts[i - 1]); displayHz = 1000 / summary(d).p50; renderDevInfo(); } }
+  requestAnimationFrame(f);
+})();
+function timerResolution() { let best = Infinity; for (let i = 0; i < 50; i++) { const a = performance.now(); let b = a; while (b === a) b = performance.now(); best = Math.min(best, b - a); } return best; }
+function renderDevInfo() {
+  const rows = [
+    ["User agent", navigator.userAgent], ["CPU threads", navigator.hardwareConcurrency || "?"], ["Device memory", navigator.deviceMemory ? navigator.deviceMemory + " GB" : "?"],
+    ["Screen", `${screen.width}×${screen.height} @ ${devicePixelRatio}x`], ["Display refresh", displayHz ? `≈ ${fmt(displayHz, 0)} Hz` : "measuring…"],
+    ["Timer resolution", `${fmt(timerResolution(), 3)} ms`], ["Secure context", String(window.isSecureContext)], ["Frame callback", hasRVFC ? "requestVideoFrameCallback" : "requestAnimationFrame"],
+  ];
+  $("devInfo").innerHTML = rows.map(([k, v]) => `<div>${k}</div><div>${v}</div>`).join("");
+}
+
+// ---------------------------------------------------------------------------
+// Wiring
+// ---------------------------------------------------------------------------
+$("selDict").innerHTML = DICT_OPTIONS.map(o => `<option value="${o[0]}">${o[0]} (${o[2]} ids)</option>`).join("");
+$("selDict").value = "DICT_4X4_50";
+dict = buildDictionary("DICT_4X4_50");
+$("selDict").addEventListener("change", () => { dict = buildDictionary($("selDict").value); tracks.clear(); generateMarkers(); });
+$("btnStart").addEventListener("click", startCamera);
+$("btnStop").addEventListener("click", stopCamera);
+$("btnApply").addEventListener("click", startCamera);
+$("selDevice").addEventListener("change", () => { if (running) startCamera(); });
+$("chkMirror").addEventListener("change", () => $("stage").classList.toggle("mirror", $("chkMirror").checked));
+$("selScale").addEventListener("change", resetStats);
+$("btnReset").addEventListener("click", resetStats);
+$("btnBench").addEventListener("click", runBenchmark);
+$("btnFlash").addEventListener("click", startFlash);
+$("btnWs").addEventListener("click", toggleWs);
+$("btnGen").addEventListener("click", generateMarkers);
+$("btnPrint").addEventListener("click", () => { generateMarkers(); window.print(); });
+$("selView").addEventListener("change", () => { video.style.visibility = "visible"; });
+if (/Mobi|Android|iPhone|iPad/i.test(navigator.userAgent)) { $("selRes").value = "1280x720"; }
+generateMarkers();
+renderDevInfo();
+window.addEventListener("resize", drawChart);
+// expose for automated testing
+window.__aruco = { ArucoDetector, buildDictionary, markerSVG, DICT_DATA };
+</script>
+</body>
+</html>
