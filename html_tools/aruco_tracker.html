@@ -213,12 +213,18 @@
             <option value="3840x2160">3840 × 2160</option>
           </select></div>
         <div class="row"><label for="selFps">Requested FPS</label>
-          <select id="selFps"><option>15</option><option selected>30</option><option>60</option><option>90</option><option>120</option></select></div>
+          <select id="selFps"><option>15</option><option>30</option><option selected>60</option><option>90</option><option>120</option><option>240</option></select></div>
+        <div class="row"><label for="selSource">Frame source</label>
+          <select id="selSource"><option value="auto" selected>Auto (fastest available)</option><option value="videoframe">VideoFrame (Chrome, direct)</option><option value="canvas">Canvas (compatible)</option></select></div>
         <div class="row"><label for="chkMirror">Mirror view</label><input type="checkbox" id="chkMirror"></div>
         <div id="exposureRow" class="row" style="display:none"><label for="rngExposure">Exposure</label>
           <div style="display:flex;gap:8px;align-items:center"><input type="range" id="rngExposure" style="flex:1"><span id="lblExposure" class="note"></span><button id="btnExpAuto" style="min-height:28px">auto</button></div></div>
         <div class="btns"><button id="btnApply">Apply (restart camera)</button></div>
         <div class="kv" id="camInfo" style="margin-top:10px"></div>
+        <details style="margin-top:10px"><summary class="note" style="cursor:pointer">All camera controls this browser exposes</summary>
+          <pre id="capsDump">start the camera first</pre>
+          <p class="note">Browsers have no standard control for image stabilization. If this list has no stabilization entry, the page cannot switch it off. A fixed-mounted camera is barely affected by it anyway.</p>
+        </details>
       </div>
     </details>
 
@@ -232,6 +238,8 @@
         <div class="row"><label for="inC">Threshold offset C</label><input type="number" id="inC" value="7" min="0" max="50"></div>
         <div class="row"><label for="inMinPer">Min marker perimeter</label><input type="number" id="inMinPer" value="40" min="12" max="2000" title="pixels, in processed image"></div>
         <div class="row"><label for="selErr">Max bit errors</label><select id="selErr"><option value="0" selected>0 (strict)</option><option value="1">1</option><option value="2">2</option></select></div>
+        <div class="row"><label for="selDecim">Outline search</label>
+          <select id="selDecim" title="Markers are first located on a smaller copy of the image; IDs and corners are still read at full resolution."><option value="0" selected>Auto (½ size from 600 px)</option><option value="1">Full resolution</option><option value="2">½ size (faster)</option><option value="3">⅓ size (fastest)</option></select></div>
         <div class="row"><label for="chkRefine">Sub-pixel corners</label><input type="checkbox" id="chkRefine" checked></div>
         <div class="row"><label for="selView">View</label>
           <select id="selView">
@@ -375,34 +383,75 @@ function buildDictionary(optName) {
 class ArucoDetector {
   constructor() { this.w = 0; this.h = 0; this.cbufX = new Int32Array(1 << 16); }
 
-  _alloc(w, h) {
-    if (w === this.w && h === this.h) return;
-    this.w = w; this.h = h;
-    this.gray = new Uint8Array(w * h);
-    this.integ = new Int32Array((w + 1) * (h + 1));
-    this.bin = new Int8Array(w * h);
-    this.cbuf = new Int32Array(Math.max(4096, 4 * (w + h) * 4));
+  _alloc(w, h, d = 1) {
+    if (w !== this.w || h !== this.h) { this.w = w; this.h = h; this.gray = new Uint8Array(w * h); this.wd = 0; }
+    const wd = Math.floor(w / d), hd = Math.floor(h / d);
+    if (wd !== this.wd || hd !== this.hd || d !== this.d) {
+      this.d = d; this.wd = wd; this.hd = hd;
+      this.dgray = d > 1 ? new Uint8Array(wd * hd) : this.gray;
+      this.integ = new Int32Array((wd + 1) * (hd + 1));
+      this.bin = new Int8Array(wd * hd);
+      this.cbuf = new Int32Array(Math.max(4096, 16 * (wd + hd)));
+    }
   }
+
+  // Box-filter downsample of the full-resolution gray image by factor d.
+  _decimate(w, d) {
+    const g = this.gray, o = this.dgray, wd = this.wd, hd = this.hd;
+    if (d === 2) {
+      for (let y = 0; y < hd; y++) {
+        let a = 2 * y * w, b = a + w, k = y * wd;
+        for (let x = 0; x < wd; x++, a += 2, b += 2) o[k + x] = (g[a] + g[a + 1] + g[b] + g[b + 1] + 2) >> 2;
+      }
+      return;
+    }
+    const dd = d * d;
+    for (let y = 0; y < hd; y++) for (let x = 0; x < wd; x++) {
+      let sum = 0;
+      for (let j = 0; j < d; j++) { const r = (y * d + j) * w + x * d; for (let i = 0; i < d; i++) sum += g[r + i]; }
+      o[y * wd + x] = (sum / dd + 0.5) | 0;
+    }
+  }
+
+  // Returns the grayscale buffer to fill directly (e.g. from a camera's Y plane), then call detectGray().
+  grayBuffer(w, h) { this._alloc(w, h); return this.gray; }
 
   detect(rgba, w, h, dict, o) {
     this._alloc(w, h);
-    const T = {}; let t = performance.now(), t2;
+    const t = performance.now();
     const gray = this.gray, n = w * h;
     for (let i = 0, j = 0; i < n; i++, j += 4) gray[i] = (rgba[j] * 77 + rgba[j + 1] * 150 + rgba[j + 2] * 29) >> 8;
-    t2 = performance.now(); T.gray = t2 - t; t = t2;
+    return this.detectGray(w, h, dict, o, performance.now() - t);
+  }
 
-    const win = o.win > 0 ? (o.win | 1) : (Math.max(7, Math.round(Math.min(w, h) / 40)) | 1);
-    this._threshold(w, h, win, o.C);
+  detectGray(w, h, dict, o, grayMs = 0) {
+    // d = decimation for the outline search (threshold + contours); decoding and corners use full resolution
+    const d = o.decimate > 0 ? o.decimate : (Math.min(w, h) >= 600 ? 2 : 1);
+    this._alloc(w, h, d);
+    const T = { gray: grayMs }; let t = performance.now(), t2;
+    if (d > 1) { this._decimate(w, d); t2 = performance.now(); T.gray += t2 - t; t = t2; }
+    const wd = this.wd, hd = this.hd;
+
+    const win = o.win > 0 ? (o.win | 1) : (Math.max(7, Math.round(Math.min(wd, hd) / 40)) | 1);
+    this._threshold(this.dgray, wd, hd, win, o.C);
     t2 = performance.now(); T.thresh = t2 - t; t = t2;
 
-    const minPts = Math.max(12, o.minPerimeter | 0), maxPts = 4 * (w + h);
-    const contours = this._findContours(w, h, minPts, maxPts);
+    const minPts = Math.max(12, (o.minPerimeter / d) | 0), maxPts = 4 * (wd + hd);
+    const contours = this._findContours(wd, hd, minPts, maxPts);
     t2 = performance.now(); T.contours = t2 - t; t = t2;
 
-    const markers = [], rejected = [];
+    const markers = [], rejected = [], off = (d - 1) / 2;
     for (const ct of contours) {
-      const quad = this._quadFromContour(ct, w, h, o.refine);
+      let quad = this._quadFromContour(ct, wd, hd, o.refine && d === 1);
       if (!quad) continue;
+      if (d > 1) {
+        quad = quad.map(v => v * d + off);
+        if (o.refine) { const rq = refineEdges(this.gray, w, h, quad, d); if (rq) quad = rq; }
+        let inside = true;
+        for (let i = 0; i < 4; i++) if (quad[2 * i] < 1 || quad[2 * i + 1] < 1 || quad[2 * i] > w - 2 || quad[2 * i + 1] > h - 2) inside = false;
+        if (!inside) continue;
+      }
+      ct.n *= d;
       const res = this._decode(quad, w, h, dict, o.maxErr);
       if (res) {
         // reorder corners so corner 0 is the marker's own top-left (OpenCV convention)
@@ -420,11 +469,11 @@ class ArucoDetector {
       if (!out.some(o => o.id === m.id && Math.hypot(ctr(o)[0] - x, ctr(o)[1] - y) < o.perim / 8)) out.push(m);
     }
     t2 = performance.now(); T.decode = t2 - t;
-    return { markers: out, rejected, timing: T, win, nContours: contours.length };
+    return { markers: out, rejected, timing: T, win, decimate: d, nContours: contours.length };
   }
 
-  _threshold(w, h, win, C) {
-    const g = this.gray, I = this.integ, B = this.bin, W1 = w + 1;
+  _threshold(g, w, h, win, C) {
+    const I = this.integ, B = this.bin, W1 = w + 1;
     for (let y = 0; y < h; y++) {
       let row = 0; const o1 = (y + 1) * W1, o0 = y * W1, gy = y * w;
       for (let x = 0; x < w; x++) { row += g[gy + x]; I[o1 + x + 1] = I[o0 + x + 1] + row; }
@@ -645,6 +694,70 @@ function refineCorners(xs, ys, n, idx, q) {
   return out;
 }
 
+function bilinear(g, w, h, x, y) {
+  if (x < 0) x = 0; else if (x > w - 1.001) x = w - 1.001;
+  if (y < 0) y = 0; else if (y > h - 1.001) y = h - 1.001;
+  const x0 = x | 0, y0 = y | 0, fx = x - x0, fy = y - y0, i = y0 * w + x0;
+  const a = g[i] + (g[i + 1] - g[i]) * fx, b = g[i + w] + (g[i + w + 1] - g[i + w]) * fx;
+  return a + (b - a) * fy;
+}
+
+// Refine a coarse quad (e.g. from the decimated image) on the full-resolution image:
+// along each side, find the dark→light edge (max gradient, sub-pixel), fit a line, intersect.
+function refineEdges(g, w, h, q, d) {
+  let cx = 0, cy = 0; for (let i = 0; i < 4; i++) { cx += q[2 * i]; cy += q[2 * i + 1]; } cx /= 4; cy /= 4;
+  const R = Math.max(2, 1.5 * d), J = Math.round(4 * R), prof = new Float32Array(J + 1);
+  const lines = [];
+  for (let s = 0; s < 4; s++) {
+    const ax = q[2 * s], ay = q[2 * s + 1], bx = q[(2 * s + 2) % 8], by = q[(2 * s + 3) % 8];
+    const L = Math.hypot(bx - ax, by - ay); if (L < 8) return null;
+    const ux = (bx - ax) / L, uy = (by - ay) / L;
+    let nx = -uy, ny = ux;
+    if (nx * ((ax + bx) / 2 - cx) + ny * ((ay + by) / 2 - cy) < 0) { nx = -nx; ny = -ny; }
+    const N = Math.max(6, Math.min(40, Math.round(L / 3)));
+    const px = [], py = [];
+    for (let k = 0; k < N; k++) {
+      const t = 0.12 + 0.76 * k / (N - 1), x0 = ax + t * (bx - ax), y0 = ay + t * (by - ay);
+      for (let j = 0; j <= J; j++) { const sv = -R + j * 0.5; prof[j] = bilinear(g, w, h, x0 + sv * nx, y0 + sv * ny); }
+      let best = 0, bj = -1;
+      for (let j = 1; j < J; j++) { const dv = prof[j + 1] - prof[j - 1]; if (dv > best) { best = dv; bj = j; } }
+      if (bj < 2 || bj > J - 2 || best < 8) continue;
+      const dm = prof[bj] - prof[bj - 2], d0 = best, dp = prof[bj + 2] - prof[bj];
+      const den = dm - 2 * d0 + dp;
+      let sub = den < 0 ? 0.5 * (dm - dp) / den : 0;
+      if (sub > 0.5) sub = 0.5; else if (sub < -0.5) sub = -0.5;
+      const sv = -R + (bj + sub) * 0.5;
+      px.push(x0 + sv * nx); py.push(y0 + sv * ny);
+    }
+    if (px.length < 4) return null;
+    let line = fitLine(px, py);
+    // one round of outlier rejection
+    const kx = [], ky = [];
+    for (let i = 0; i < px.length; i++) if (Math.abs((px[i] - line[0]) * -line[3] + (py[i] - line[1]) * line[2]) < 0.75) { kx.push(px[i]); ky.push(py[i]); }
+    if (kx.length >= 4 && kx.length < px.length) line = fitLine(kx, ky);
+    lines.push(line);
+  }
+  const out = [];
+  for (let s = 0; s < 4; s++) {
+    const A = lines[(s + 3) % 4], B = lines[s];
+    const den = A[2] * B[3] - A[3] * B[2];
+    if (Math.abs(den) < 1e-6) return null;
+    const t = ((B[0] - A[0]) * B[3] - (B[1] - A[1]) * B[2]) / den;
+    const x = A[0] + t * A[2], y = A[1] + t * A[3];
+    if (Math.hypot(x - q[2 * s], y - q[2 * s + 1]) > 2 * R + 1) return null;
+    out.push(x, y);
+  }
+  return out;
+}
+function fitLine(xs, ys) {
+  const n = xs.length; let mx = 0, my = 0;
+  for (let i = 0; i < n; i++) { mx += xs[i]; my += ys[i]; } mx /= n; my /= n;
+  let sxx = 0, syy = 0, sxy = 0;
+  for (let i = 0; i < n; i++) { const dx = xs[i] - mx, dy = ys[i] - my; sxx += dx * dx; syy += dy * dy; sxy += dx * dy; }
+  const a = 0.5 * Math.atan2(2 * sxy, sxx - syy);
+  return [mx, my, Math.cos(a), Math.sin(a)];
+}
+
 // Homography mapping unit square (0,0),(1,0),(1,1),(0,1) → quad corners.
 function squareToQuad(q) {
   const [x0, y0, x1, y1, x2, y2, x3, y3] = q;
@@ -715,7 +828,7 @@ let captureTimeSeen = false;
 function resetStats() {
   for (const k in S) S[k].clear();
   tracks.clear(); csvRows.length = 0; droppedFrames = 0; processedFrames = 0; cameraFrames = 0;
-  lastFrameStamp = null; lastPresented = null;
+  lastFrameStamp = null; lastPresented = null; lastFrameTs = null;
 }
 
 // ---------------------------------------------------------------------------
@@ -770,8 +883,9 @@ async function startCamera() {
   setStatus("running", "ok");
   await listDevices();
   setupExposure();
+  if ($("selSource").value !== "canvas" && typeof MediaStreamTrackProcessor === "function") startFrameReader();
+  else { frameSourceInfo = typeof MediaStreamTrackProcessor === "function" ? "canvas (selected)" : "canvas (VideoFrame API not available)"; scheduleFrame(); }
   updateCamInfo();
-  scheduleFrame();
 }
 
 function stopCamera() {
@@ -779,6 +893,7 @@ function stopCamera() {
   if (rvfcHandle !== null && video.cancelVideoFrameCallback) video.cancelVideoFrameCallback(rvfcHandle);
   if (rafHandle !== null) cancelAnimationFrame(rafHandle);
   rvfcHandle = rafHandle = null;
+  if (frameReader) { frameReader.cancel().catch(() => {}); frameReader = null; }
   if (stream) stream.getTracks().forEach(t => t.stop());
   stream = null; track = null;
   $("btnStart").disabled = false; $("btnStop").disabled = true;
@@ -819,6 +934,14 @@ $("btnExpAuto").addEventListener("click", async () => {
   updateCamInfo();
 });
 
+function capsText() {
+  if (!track || !track.getCapabilities) return "not reported by browser";
+  const c = track.getCapabilities();
+  const parts = [];
+  if (c.frameRate && c.frameRate.max) parts.push(`up to ${fmt(c.frameRate.max, 0)} fps`);
+  if (c.width && c.height && c.width.max) parts.push(`up to ${c.width.max} × ${c.height.max}`);
+  return parts.length ? parts.join(", ") : "not reported by browser";
+}
 function updateCamInfo() {
   if (!track) { $("camInfo").innerHTML = ""; return; }
   const s = track.getSettings();
@@ -826,11 +949,17 @@ function updateCamInfo() {
     ["Camera", track.label || "–"],
     ["Delivered size", `${video.videoWidth} × ${video.videoHeight}`],
     ["Reported FPS", s.frameRate ? fmt(s.frameRate, 1) : "–"],
+    ["Camera supports", capsText()],
+    ["Frame source", frameSourceInfo],
     ["Exposure", s.exposureMode ? s.exposureMode + (s.exposureTime ? ` (${(s.exposureTime / 10).toFixed(1)} ms)` : "") : "–"],
     ["Frame timing API", hasRVFC ? "requestVideoFrameCallback" : "requestAnimationFrame (approx.)"],
     ["Capture timestamps", captureTimeSeen ? "yes (true capture → result latency)" : "not exposed by browser"],
   ];
   $("camInfo").innerHTML = rows.map(([k, v]) => `<div>${k}</div><div>${v}</div>`).join("");
+  try {
+    const caps = track.getCapabilities ? track.getCapabilities() : null;
+    $("capsDump").textContent = "capabilities: " + (caps ? JSON.stringify(caps, null, 1) : "not supported by this browser") + "\n\nsettings: " + JSON.stringify(track.getSettings(), null, 1);
+  } catch (_) {}
 }
 
 // ---------------------------------------------------------------------------
@@ -858,14 +987,71 @@ function readOptions() {
   return {
     win: Number($("inWin").value) || 0, C: Number($("inC").value) || 0,
     minPerimeter: Number($("inMinPer").value) || 40, maxErr: Number($("selErr").value) || 0,
-    refine: $("chkRefine").checked,
+    refine: $("chkRefine").checked, decimate: Number($("selDecim").value) || 0,
   };
 }
 
-function processFrame(meta) {
+// Fast path (Chrome): read camera frames as VideoFrames and copy the luma (Y) plane straight into the
+// detector, skipping the canvas draw + GPU readback + RGBA→gray conversion.
+let frameReader = null, frameSourceInfo = "–", frameBuf = null, lastFrameTs = null, medInterval = null;
+async function startFrameReader() {
+  let reader;
+  try {
+    const mstp = new MediaStreamTrackProcessor({ track, maxBufferSize: 1 });
+    reader = mstp.readable.getReader();
+  } catch (e) {
+    frameSourceInfo = "canvas (VideoFrame failed: " + e.message + ")"; scheduleFrame(); return;
+  }
+  frameReader = reader; frameSourceInfo = "VideoFrame";
+  while (running && frameReader === reader) {
+    let r;
+    try { r = await reader.read(); } catch (_) { break; }
+    if (r.done) break;
+    const frame = r.value;
+    try { await processFrame(null, frame); }
+    catch (e) { console.error(e); }
+    finally { frame.close(); }
+  }
+}
+
+const YUV = /^(I420|I420A|I422|I422A|I444|I444A|NV12)$/, RGBX = /^(RGBA|RGBX|BGRA|BGRX)$/;
+async function grabVideoFrame(frame, pw, ph, vw, vh) {
+  const fmtv = frame.format;
+  const rotated = (frame.rotation || 0) !== 0 || frame.flip;
+  if (!fmtv || rotated || !(YUV.test(fmtv) || RGBX.test(fmtv))) return null;
+  const size = frame.allocationSize();
+  if (!frameBuf || frameBuf.length < size) frameBuf = new Uint8Array(size);
+  const layout = await frame.copyTo(frameBuf);
+  const t = performance.now();
+  const g = detector.grayBuffer(pw, ph), { offset, stride } = layout[0], b = frameBuf;
+  if (YUV.test(fmtv)) {
+    if (pw === vw && ph === vh) {
+      for (let y = 0; y < ph; y++) g.set(b.subarray(offset + y * stride, offset + y * stride + pw), y * pw);
+    } else {
+      const xs = new Int32Array(pw); for (let x = 0; x < pw; x++) xs[x] = Math.min(vw - 1, ((x + 0.5) * vw / pw) | 0);
+      for (let y = 0; y < ph; y++) { const r = offset + Math.min(vh - 1, ((y + 0.5) * vh / ph) | 0) * stride, o = y * pw; for (let x = 0; x < pw; x++) g[o + x] = b[r + xs[x]]; }
+    }
+    return { kind: "VideoFrame " + fmtv + " (luma plane)", grayMs: performance.now() - t };
+  }
+  const bgr = fmtv[0] === "B", ri = bgr ? 2 : 0, bi = bgr ? 0 : 2;
+  if (pw === vw && ph === vh) {
+    for (let y = 0; y < ph; y++) {
+      let j = offset + y * stride; const o = y * pw;
+      for (let x = 0; x < pw; x++, j += 4) g[o + x] = (b[j + ri] * 77 + b[j + 1] * 150 + b[j + bi] * 29) >> 8;
+    }
+    return { kind: "VideoFrame " + fmtv, grayMs: performance.now() - t };
+  }
+  for (let y = 0; y < ph; y++) {
+    const r = offset + Math.min(vh - 1, ((y + 0.5) * vh / ph) | 0) * stride, o = y * pw;
+    for (let x = 0; x < pw; x++) { const j = r + 4 * Math.min(vw - 1, ((x + 0.5) * vw / pw) | 0); g[o + x] = (b[j + ri] * 77 + b[j + 1] * 150 + b[j + bi] * 29) >> 8; }
+  }
+  return { kind: "VideoFrame " + fmtv, grayMs: performance.now() - t };
+}
+
+async function processFrame(meta, frame = null) {
   if (paused) return;
   const t0 = performance.now();
-  const vw = video.videoWidth, vh = video.videoHeight;
+  const vw = frame ? frame.visibleRect.width : video.videoWidth, vh = frame ? frame.visibleRect.height : video.videoHeight;
   if (!vw || !vh) return;
   const scale = Number($("selScale").value);
   const pw = Math.max(16, Math.round(vw * scale)), ph = Math.max(16, Math.round(vh * scale));
@@ -874,27 +1060,56 @@ function processFrame(meta) {
   lastProcSize = [pw, ph]; lastScale = pw / vw;
 
   // frame bookkeeping
-  let captureTime = null;
-  if (meta) {
-    if (typeof meta.captureTime === "number" && meta.captureTime > 0) { captureTime = meta.captureTime; if (!captureTimeSeen) { captureTimeSeen = true; updateCamInfo(); } }
-    if (lastPresented !== null) {
-      const delta = meta.presentedFrames - lastPresented;
-      if (delta > 1) droppedFrames += delta - 1;
-      cameraFrames += Math.max(1, delta);
+  let captureTime = null, stamp;
+  if (frame) {
+    const ts = frame.timestamp / 1000;
+    // Chrome stamps camera frames with the capture time on the performance.now() clock; accept it only if plausible
+    if (ts > 0 && t0 - ts >= 0 && t0 - ts < 1000) { captureTime = ts; if (!captureTimeSeen) { captureTimeSeen = true; updateCamInfo(); } }
+    if (lastFrameTs !== null) {
+      const dlt = ts - lastFrameTs;
+      S.interval.push(dlt);
+      if (medInterval && dlt > 1.5 * medInterval) droppedFrames += Math.round(dlt / medInterval) - 1;
+    }
+    lastFrameTs = ts; cameraFrames++; stamp = ts;
+    S.camStamp.push(ts);
+  } else {
+    if (meta) {
+      if (typeof meta.captureTime === "number" && meta.captureTime > 0) { captureTime = meta.captureTime; if (!captureTimeSeen) { captureTimeSeen = true; updateCamInfo(); } }
+      if (lastPresented !== null) {
+        const delta = meta.presentedFrames - lastPresented;
+        if (delta > 1) droppedFrames += delta - 1;
+        cameraFrames += Math.max(1, delta);
+      } else cameraFrames++;
+      lastPresented = meta.presentedFrames;
     } else cameraFrames++;
-    lastPresented = meta.presentedFrames;
-  } else cameraFrames++;
-  const stamp = captureTime ?? t0;
-  if (lastFrameStamp !== null) S.interval.push(stamp - lastFrameStamp);
-  lastFrameStamp = stamp;
+    stamp = captureTime ?? t0;
+    if (lastFrameStamp !== null) S.interval.push(stamp - lastFrameStamp);
+    lastFrameStamp = stamp;
+    S.camStamp.push(stamp);
+  }
 
   // 1) grab pixels
-  pctx.drawImage(video, 0, 0, pw, ph);
-  const img = pctx.getImageData(0, 0, pw, ph);
-  const t1 = performance.now();
-
-  // 2) detect
-  const res = detector.detect(img.data, pw, ph, dict, readOptions());
+  let res, img = null, drawSrc = proc, grabbed = null;
+  if (frame) {
+    try { grabbed = await grabVideoFrame(frame, pw, ph, vw, vh); } catch (e) { grabbed = null; }
+    drawSrc = frame;
+  }
+  let t1;
+  if (grabbed) {
+    t1 = performance.now() - grabbed.grayMs;
+    if (frameSourceInfo !== grabbed.kind) { frameSourceInfo = grabbed.kind; updateCamInfo(); }
+    res = detector.detectGray(pw, ph, dict, readOptions(), grabbed.grayMs);
+  } else {
+    pctx.drawImage(frame || video, 0, 0, pw, ph);
+    img = pctx.getImageData(0, 0, pw, ph);
+    t1 = performance.now();
+    drawSrc = proc;
+    if (frame && !frameSourceInfo.startsWith("VideoFrame → canvas")) {
+      frameSourceInfo = "VideoFrame → canvas (" + (frame.rotation ? "rotated frames: hold the phone in landscape for the fast path" : "format " + frame.format) + ")";
+      updateCamInfo();
+    }
+    res = detector.detect(img.data, pw, ph, dict, readOptions());
+  }
   const t2 = performance.now();
   const inv = vw / pw;
   for (const m of res.markers) {
@@ -904,12 +1119,12 @@ function processFrame(meta) {
   lastResult = res;
 
   // 3) draw
-  drawFrame(res, img, pw, ph);
+  drawFrame(res, drawSrc, pw, ph);
   const t3 = performance.now();
 
   // stats
   processedFrames++;
-  S.procStamp.push(t3); S.camStamp.push(stamp);
+  S.procStamp.push(t3);
   S.grab.push(t1 - t0); S.gray.push(res.timing.gray); S.thresh.push(res.timing.thresh);
   S.contours.push(res.timing.contours); S.decode.push(res.timing.decode); S.detect.push(t2 - t1);
   S.draw.push(t3 - t2); S.pipeline.push(t3 - t0);
@@ -929,13 +1144,17 @@ function resizeStage(vw, vh) {
   stage.style.width = `min(100%, calc(72vh * ${vw / vh}))`;
 }
 
-function drawFrame(res, img, pw, ph) {
+const binCanvas = document.createElement("canvas"), binCtx = binCanvas.getContext("2d");
+function drawFrame(res, src, pw, ph) {
   const mode = $("selView").value;
-  if (mode === "processed") vctx.drawImage(proc, 0, 0);
+  if (mode === "processed") vctx.drawImage(src, 0, 0, pw, ph);
   else if (mode === "threshold") {
-    const out = vctx.createImageData(pw, ph), b = detector.bin, d = out.data;
+    const bw = detector.wd, bh = detector.hd;
+    if (binCanvas.width !== bw || binCanvas.height !== bh) { binCanvas.width = bw; binCanvas.height = bh; }
+    const out = binCtx.createImageData(bw, bh), b = detector.bin, d = out.data;
     for (let i = 0, j = 0; i < b.length; i++, j += 4) { const v = b[i] !== 0 ? 0 : 255; d[j] = d[j + 1] = d[j + 2] = v; d[j + 3] = 255; }
-    vctx.putImageData(out, 0, 0);
+    binCtx.putImageData(out, 0, 0);
+    vctx.imageSmoothingEnabled = false; vctx.drawImage(binCanvas, 0, 0, pw, ph); vctx.imageSmoothingEnabled = true;
   } else vctx.clearRect(0, 0, pw, ph);
 
   const mirror = $("chkMirror").checked;
@@ -980,7 +1199,7 @@ function updateTracks(markers) {
 // UI refresh (4 Hz, so DOM work does not disturb measurements)
 // ---------------------------------------------------------------------------
 const STAGES = [
-  ["interval", "Camera frame interval"], ["grab", "Grab frame (draw + read pixels)"], ["gray", "Grayscale"],
+  ["interval", "Camera frame interval"], ["grab", "Grab frame (copy pixels)"], ["gray", "Grayscale + downsample"],
   ["thresh", "Adaptive threshold"], ["contours", "Contour tracing"], ["decode", "Quad fit + decode"],
   ["detect", "Detector total"], ["draw", "Draw overlay"], ["pipeline", "Processing total (grab → overlay)"],
   ["age", "Frame age when processing starts"], ["latency", "Capture → detection result"],
@@ -1005,7 +1224,16 @@ function refreshUI() {
   const st = track ? track.getSettings() : {};
   $("kCamFpsHint").textContent = `${video.videoWidth}×${video.videoHeight} · requested ${$("selFps").value}` + (st.frameRate ? `, driver ${fmt(st.frameRate, 0)}` : "");
   $("kProcFps").innerHTML = `${fmt(procFps, 1)}<small>fps</small>`;
-  $("kProcFpsHint").textContent = `${processedFrames} frames · ${droppedFrames} skipped`;
+  if (sums.interval) medInterval = sums.interval.p50;
+  let limit = "";
+  if (sums.pipeline && camShown) {
+    if (sums.pipeline.p50 > 0.85 * 1000 / camShown) limit = " · limited by processing";
+    else {
+      const capMax = track && track.getCapabilities ? (track.getCapabilities().frameRate || {}).max : null;
+      limit = " · limited by camera" + (capMax && capMax > camShown * 1.3 ? ` (supports up to ${fmt(capMax, 0)} fps)` : "");
+    }
+  }
+  $("kProcFpsHint").textContent = `${processedFrames} frames · ${droppedFrames} skipped${limit}`;
   if (sums.pipeline) {
     $("kProc").innerHTML = `${fmt(sums.pipeline.p50, 1)}<small>ms</small>`;
     const budget = camShown ? 1000 / camShown : null;
@@ -1020,7 +1248,7 @@ function refreshUI() {
   }
   const nm = lastResult ? lastResult.markers.length : 0;
   $("kMarkers").textContent = nm;
-  $("kMarkersHint").textContent = lastResult ? `${lastResult.nContours} contours · ${lastResult.rejected.length} rejected · win ${lastResult.win}px` : "";
+  $("kMarkersHint").textContent = lastResult ? `${lastResult.nContours} contours · ${lastResult.rejected.length} rejected · outline search at 1/${lastResult.decimate}` : "";
 
   const tb = $("statsTable").tBodies[0];
   tb.innerHTML = STAGES.map(([k, label]) => {
@@ -1299,7 +1527,7 @@ function buildReport() {
   lines.push(`Browser: ${navigator.userAgent}`);
   lines.push(`CPU threads: ${navigator.hardwareConcurrency || "?"}, device memory: ${navigator.deviceMemory || "?"} GB, display ≈ ${fmt(displayHz, 0)} Hz`);
   if (track) { const st = track.getSettings(); lines.push(`Camera: ${track.label} — ${video.videoWidth}x${video.videoHeight} @ requested ${$("selFps").value} fps (driver ${fmt(st.frameRate, 1)})`); }
-  lines.push(`Dictionary ${dict.name}, processing ${lastProcSize[0]}x${lastProcSize[1]}, refine ${$("chkRefine").checked}`);
+  lines.push(`Dictionary ${dict.name}, processing ${lastProcSize[0]}x${lastProcSize[1]}, outline search 1/${lastResult ? lastResult.decimate : "?"}, refine ${$("chkRefine").checked}, frame source ${frameSourceInfo}`);
   lines.push(`Processed frames: ${processedFrames}, skipped: ${droppedFrames}, processed fps: ${fmt(rate(S.procStamp), 1)}`);
   for (const [k, label] of STAGES) { const x = s(k); lines.push(`${label.padEnd(36)} ${x ? `avg ${fmt(x.avg, 2)}  p50 ${fmt(x.p50, 2)}  p95 ${fmt(x.p95, 2)}  max ${fmt(x.max, 2)} ms` : "n/a"}`); }
   if (window.__bench) lines.push("Throughput: " + window.__bench.map(r => `${r.w}x${r.h}: ${fmt(r.p50, 2)} ms (${fmt(1000 / r.p50, 0)} fps)`).join(", "));
@@ -1349,6 +1577,7 @@ $("btnStart").addEventListener("click", startCamera);
 $("btnStop").addEventListener("click", stopCamera);
 $("btnApply").addEventListener("click", startCamera);
 $("selDevice").addEventListener("change", () => { if (running) startCamera(); });
+$("selSource").addEventListener("change", () => { if (running) startCamera(); });
 $("chkMirror").addEventListener("change", () => $("stage").classList.toggle("mirror", $("chkMirror").checked));
 $("selScale").addEventListener("change", resetStats);
 $("btnReset").addEventListener("click", resetStats);
